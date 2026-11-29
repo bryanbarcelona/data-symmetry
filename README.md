@@ -4,7 +4,7 @@
 
 # Data-Symmetry
 
-A powerful, high-performance command-line utility built in Go for maintaining order and efficiency across your file systems. **Data-Symmetry** (`ds`) provides a suite of concurrent tools for identifying junk, eliminating duplicates, and synchronizing directory trees.
+A powerful, high-performance command-line utility built in Go for maintaining order and efficiency across your file systems. **Data-Symmetry** (`ds`) provides a suite of concurrent tools for identifying junk, eliminating duplicates, and synchronizing directory trees. Run it without installing via `uvx data-symmetry`. It is built to be used by people and AI agents alike (`--json`, stable exit codes).
 
 -----
 
@@ -18,41 +18,53 @@ Finds and optionally deletes common temporary and junk files from a specified di
 
   * **Target Files**: Identifies files matching patterns like Office temporary files (`~$$`), generic temporary files (`.tmp`), LibreOffice locks (`.~lock.`), backup copies (`.bak`), and system files like `Thumbs.db` and `.DS_Store`.
 
-### 2\. `twincheck`
+### Shared matching engine
 
-Compares the contents of two directory trees to identify differences and discrepancies. Read-only — never modifies files.
+`twincheck` and `dupekill` share one scanner, one set of hashers and one matcher, and take the same `--match` strategies. `twincheck` lists files that have **no** counterpart in the other tree. `dupekill` acts on files that **do** have one.
 
-  * **Hash modes** (`--hash-mode`): Controls hashing behavior:
-      * **`off`** *(default)*: Compares files by **path and size only**. Fast, no hashing.
-      * **`smart`**: Hashes only files that are **missing-by-path** in one tree. Good balance of speed and confidence.
-      * **`strict`**: Full content hash of every file in both trees. Catches renames and moves.
-  * **Report modes** (`--mode` / `-m`): Controls what to display:
-      * **`all`** *(default)*: Show all differences.
-      * **`missing_a`**: Show only files missing from tree A.
-      * **`missing_b`**: Show only files missing from tree B.
-  * **`-H`**: Shorthand for `--hash-mode=smart`.
-  * **`--case-sensitive`**: Enable case-sensitive path comparison. Default is case-insensitive, which is correct for most phone/camera exports vs desktop comparisons.
+| `--match` | Two files match when they have… |
+|---|---|
+| `path` | the same relative path |
+| `path+size` | the same relative path and size *(twincheck default)* |
+| `name+size` | the same file name and size, in any folder |
+| `path+hash` | the same relative path and content |
+| `hash` | the same content, anywhere; catches renames and moves *(dupekill default)* |
+| `smart` | the same path and size, or else the same content anywhere *(twincheck only)* |
+| `pixel` | identical decoded pixels, whatever the format, encoder or metadata (JPEG, PNG, GIF, WebP, BMP, TIFF, HEIC) |
+| `perceptual` | visually similar images (resized, recompressed) within `--threshold` bits (0–64, default 5) |
 
-### 3\. `dupekill`
+Content matching only reads what it must. A **size pre-filter** comes first: only files whose size appears on both sides are hashed. `pixel` uses the equivalent **dimension pre-filter**.
+  * **`--partial-hash`** (`hash`, `path+hash`, `smart`): hashes three 1 MB segments (start, middle, end) first. Files under 3 MB are hashed in full. Every partial match is then verified with a full hash.
+  * **`--unsafe`**: with `--partial-hash`, skips that verification. This carries a near-zero false-positive risk for photos and videos, and is not recommended for arbitrary files.
+  * **`--case-sensitive`**: path and name comparison is case-insensitive by default.
+  * **`--workers`**: number of concurrent readers (default 32). Lower it for spinning disks.
 
-Removes duplicate files from one or more cleanup directories. Supports two modes of operation:
+Scanning never follows symlinks or junctions and never opens special files. Unreadable directories and files that cannot be hashed are listed as **problems** and set exit status 2. They are never silently dropped.
 
-  * **Reference + Cleanup**: Files in `--cleanup` that also exist in `--reference` are flagged for removal. The reference tree is never modified.
-  * **Internal dedupe**: Pass `--cleanup` alone (no `--reference`) to deduplicate files within a single folder. The alphabetically first path in each duplicate group is kept.
+### 2\. `twincheck` (alias `compare`)
 
-  **Duplicate matching modes** (`--mode`):
-  * **`path`**: Same relative path only. Fast but unsafe unless directory structures are identical.
-  * **`path+size`**: Same relative path and file size.
-  * **`filename+size`**: Same filename and file size, regardless of subdirectory.
-  * **`path+hash`**: Same relative path and content hash.
-  * **`hash`** *(default)*: Same content hash only. Most thorough of the byte-level modes — catches renamed or moved duplicates.
-  * **`pixel-hash`**: Decodes each image and hashes its raw pixel data instead of its file bytes, so two images with identical pixels match even if they differ in metadata, encoder, compression level, or container format entirely (e.g. a re-saved PNG, or the same photo as a JPEG and a TIFF). Supports JPEG, PNG, GIF, WebP, BMP, TIFF, and HEIC. Non-image files are skipped automatically.
+Compares two directory trees and lists the files of each tree that have no counterpart in the other. Read-only.
 
-  **Hashing optimization flags** (applies to `hash` and `path+hash` modes):
-  * **`--partial-hash`**: Instead of reading entire files, hashes three 1 MB segments: the first 1 MB (header), 1 MB from the exact midpoint (center), and the last 1 MB (footer). Files under 3 MB are fully hashed automatically. Dramatically faster for large media collections.
-  * **`--unsafe`**: Requires `--partial-hash`. Skips the full-hash verification pass that runs after partial matches. Near-zero false-positive risk for photos and videos (EXIF headers and compressed frame data at the midpoint are unique per file), but not recommended for arbitrary file types.
+  * **`-a`, `-b`**: the two trees.
+  * **`--match`**: see above. `-H` is shorthand for `--match smart`.
+  * **`--show`**: `all` *(default)*, `only-a` or `only-b`.
 
-  In `hash` mode, a **size pre-filter** always runs first: only files whose size appears in both trees are ever read or hashed. Unique-sized files are skipped entirely. `pixel-hash` mode runs the equivalent **dimension pre-filter**: only images whose width×height appears in both trees are fully decoded and hashed.
+The old `--hash-mode off|smart|strict` and `--mode missing_a|missing_b` flags still work, with a deprecation notice.
+
+### 3\. `dupekill` (alias `dedupe`)
+
+Deletes duplicate files, or moves them away with `--move-to`.
+
+  * **Reference + cleanup**: files in `--cleanup` (repeatable) that duplicate a file in `--reference` are removed. The reference tree is never modified.
+  * **Single tree**: with `--cleanup` alone, duplicates within that tree are removed, and the alphabetically first path of each group is kept.
+
+**Safety:**
+  * The plan is always shown first.
+  * Nothing changes without a `y` at the single prompt, or `--yes`. Without a terminal and without `--yes`, the run is a dry run. `--dry-run` forces one.
+  * Overlapping reference, cleanup and `--move-to` folders are refused.
+  * Immediately before each removal, the file is re-checked: it must still exist, be unchanged since the scan, and not be the reference itself (for example a hard link).
+  * `--move-to` keeps relative paths (`<move-to>/<cleanup folder name>/<path>`) and never overwrites. Across volumes it copies the file, verifies the copy's hash, and only then removes the original.
+  * Afterwards, only directories emptied by this run are removed, never the tree root. `--keep-empty-dirs` keeps them too.
 
 ### 4\. `cachewhack`
 
@@ -67,13 +79,23 @@ System-wide cache-folder exterminator. Discovers and safely deletes (or empties)
 
 ## 💻 Installation
 
-### Pre-built binaries (recommended)
+### Run with uvx (no install)
+
+```bash
+uvx data-symmetry twincheck -a /backup -b /live
+uvx --from data-symmetry ds dupekill --cleanup /photos --dry-run   # same binary, as `ds`
+uv tool install data-symmetry                                      # keep `ds` on PATH
+```
+
+The PyPI wheels hold the native Go binary for Linux, macOS and Windows on x86-64 and ARM64. Python is only used to fetch them.
+
+### Pre-built binaries
 
 Download the latest release for your OS and architecture from the [Releases page](https://github.com/bryanbarcelona/data-symmetry/releases). Extract and place `ds` (or `ds.exe` on Windows) somewhere on your `PATH`.
 
 ### From source
 
-Requires Go 1.21+.
+Requires Go 1.25+.
 
 ```bash
 go install github.com/bryanbarcelona/data-symmetry/cmd/ds@latest
@@ -103,27 +125,30 @@ ds junksweep -d /path/to/my-photo-archive -o junk_files.txt
 # Fast comparison: path + size only (no hashing)
 ds twincheck -a /drive/a -b /drive/b
 
-# Smart: hash only files missing by path between the two trees
+# Smart: path + size, then content for whatever did not match by path
 ds twincheck -a /backup/data -b /live/data -H
 
-# Strict: full content hash of every file in both trees
-ds twincheck -a /master/disk -b /clone/disk --hash-mode strict -o report.txt
+# Content anywhere: catches renames and moves
+ds twincheck -a /master/disk -b /clone/disk --match hash -o report.txt
 
-# Case-sensitive comparison (default is case-insensitive)
-ds twincheck -a /photos/old-phone -b /photos/new-phone -H --case-sensitive
+# Only what the new phone is missing, as JSON
+ds compare -a /photos/old-phone -b /photos/new-phone --match hash --partial-hash --show only-a --json
 ```
 
 ### `ds dupekill` Examples
 
 ```bash
-# Delete files in /cleanup/ that are duplicates (by content hash) of files in /reference/
+# Preview: which files in /cleanup/ duplicate (by content) a file in /reference/
+ds dupekill --reference /path/to/reference --cleanup /path/to/cleanup --dry-run
+
+# Delete them (prompts once)
 ds dupekill --reference /path/to/reference --cleanup /path/to/cleanup
 
 # Use multiple cleanup directories
 ds dupekill --reference /master/photos --cleanup /photos/unsorted --cleanup /photos/old
 
-# Internal dedupe: remove duplicates within a single folder (keeps alphabetically first)
-ds dupekill --cleanup /path/to/folder --mode hash
+# Single-tree dedupe: remove duplicates within one folder (keeps alphabetically first)
+ds dupekill --cleanup /path/to/folder
 
 # Fast mode for large media libraries: partial hash + size pre-filter + full verify
 ds dupekill --reference /old-phone --cleanup /new-phone --partial-hash
@@ -132,15 +157,32 @@ ds dupekill --reference /old-phone --cleanup /new-phone --partial-hash
 # skips full-hash verify, safe for photos/videos
 ds dupekill --reference /old-phone --cleanup /new-phone --partial-hash --unsafe
 
-# Match by filename + size instead of content (useful when content is guaranteed identical)
-ds dupekill --reference /master --cleanup /incoming --mode filename+size
+# Match by file name + size instead of content (useful when content is guaranteed identical)
+ds dupekill --reference /master --cleanup /incoming --match name+size
 
-# Move duplicates to a folder instead of deleting them
+# Move duplicates to a folder instead of deleting them (keeps relative paths)
 ds dupekill --reference /master --cleanup /archive --move-to /trash/dupes
 
 # Match images by actual pixel content, ignoring metadata/format/re-encoding
-ds dupekill --reference /master/photos --cleanup /downloads --mode pixel-hash
+ds dupekill --reference /master/photos --cleanup /downloads --match pixel
+
+# Match resized or recompressed copies of photos (lower --threshold is stricter)
+ds dupekill --reference /master/photos --cleanup /downloaded --match perceptual --threshold 4
 ```
+
+### Scripts and AI agents
+
+`twincheck` and `dupekill` behave predictably without a terminal:
+
+  * **Output:** the report goes to stdout (or `--out`). Status lines, warnings and prompts go to stderr. Progress bars only appear on a terminal.
+  * **`--json`:** a single machine-readable document. It includes `problems` (anything unreadable) and, for `dupekill`, the full plan, `applied` and per-file `results` (`processed`, `skipped` with reasons, `failed`).
+  * **`dupekill`:** never prompts without a terminal. It reports the plan and does nothing, unless `--yes` is given. Recommended agent flow: run with `--dry-run --json`, review the plan, then repeat with `--yes --json`.
+  * **Exit status:**
+    * `0`: success (for `twincheck`, the trees match).
+    * `1`: `twincheck` found differences.
+    * `2`: error, problems while scanning, or failed operations.
+
+`junksweep` and `cachewhack` only delete after an interactive confirmation. Without a terminal they abort.
 
 ### `ds cachewhack` Examples
 
