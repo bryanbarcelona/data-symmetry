@@ -19,29 +19,32 @@ import (
 type Mode string
 
 const (
-	ModePathOnly     Mode = "path"
-	ModePathSize     Mode = "path+size"
-	ModePathHash     Mode = "path+hash"
-	ModeHashOnly     Mode = "hash"
-	ModeFilenameSize Mode = "filename+size"
-	ModePixelHash    Mode = "pixel-hash"
+	ModePathOnly       Mode = "path"
+	ModePathSize       Mode = "path+size"
+	ModePathHash       Mode = "path+hash"
+	ModeHashOnly       Mode = "hash"
+	ModeFilenameSize   Mode = "filename+size"
+	ModePixelHash      Mode = "pixel-hash"
+	ModePerceptualHash Mode = "perceptual-hash"
 )
 
 const (
-	partialSegmentSize = 1 * 1024 * 1024       // 1 MB per segment
+	partialSegmentSize = 1 * 1024 * 1024        // 1 MB per segment
 	partialThreshold   = 3 * partialSegmentSize // files below this are fully hashed
 )
 
 type file struct {
-	root      string
-	rel       string
-	abs       string
-	size      int64
-	hash      string
-	isImage   bool
-	width     int
-	height    int
-	pixelHash string
+	root              string
+	rel               string
+	abs               string
+	size              int64
+	hash              string
+	isImage           bool
+	width             int
+	height            int
+	pixelHash         string
+	perceptualHash    uint64
+	hasPerceptualHash bool
 }
 
 type duplicate struct {
@@ -670,10 +673,11 @@ func run(cmd *cobra.Command, args []string) error {
 	ignoreCase, _ := cmd.Flags().GetBool("ignore-case")
 	partialHash, _ := cmd.Flags().GetBool("partial-hash")
 	unsafePartial, _ := cmd.Flags().GetBool("unsafe")
+	threshold, _ := cmd.Flags().GetInt("threshold")
 
 	mode := Mode(modeStr)
-	if mode != ModePathOnly && mode != ModePathSize && mode != ModeFilenameSize && mode != ModePathHash && mode != ModeHashOnly && mode != ModePixelHash {
-		return fmt.Errorf("invalid mode: %s (use: path, path+size, filename+size, path+hash, hash, pixel-hash)", modeStr)
+	if mode != ModePathOnly && mode != ModePathSize && mode != ModeFilenameSize && mode != ModePathHash && mode != ModeHashOnly && mode != ModePixelHash && mode != ModePerceptualHash {
+		return fmt.Errorf("invalid mode: %s (use: path, path+size, filename+size, path+hash, hash, pixel-hash, perceptual-hash)", modeStr)
 	}
 
 	if unsafePartial && !partialHash {
@@ -681,6 +685,9 @@ func run(cmd *cobra.Command, args []string) error {
 	}
 	if partialHash && mode != ModeHashOnly && mode != ModePathHash {
 		return fmt.Errorf("--partial-hash only applies to hash and path+hash modes")
+	}
+	if mode == ModePerceptualHash && (threshold < 0 || threshold > 64) {
+		return fmt.Errorf("--threshold must be between 0 and 64")
 	}
 
 	// --- flexible validation for solo cleanup vs ref+cleanup ---
@@ -725,7 +732,11 @@ func run(cmd *cobra.Command, args []string) error {
 		}
 		output(outFile, fmt.Sprintf("Found %d files", len(files)))
 
-		duplicates = findInternalDuplicates(files, mode, ignoreCase, partialHash, unsafePartial, outFile)
+		if mode == ModePerceptualHash {
+			duplicates = findInternalPerceptualDuplicates(files, threshold, outFile)
+		} else {
+			duplicates = findInternalDuplicates(files, mode, ignoreCase, partialHash, unsafePartial, outFile)
+		}
 		emptyDirRoots = []string{soloTree}
 	} else {
 		// --- REFERENCE + CLEANUP ---
@@ -747,7 +758,11 @@ func run(cmd *cobra.Command, args []string) error {
 			allCleanupFiles = append(allCleanupFiles, cleanupFiles...)
 		}
 
-		duplicates = findDuplicates(referenceFiles, allCleanupFiles, mode, ignoreCase, partialHash, unsafePartial, outFile)
+		if mode == ModePerceptualHash {
+			duplicates = findPerceptualDuplicates(referenceFiles, allCleanupFiles, threshold, outFile)
+		} else {
+			duplicates = findDuplicates(referenceFiles, allCleanupFiles, mode, ignoreCase, partialHash, unsafePartial, outFile)
+		}
 		emptyDirRoots = cleanup
 	}
 
@@ -802,11 +817,12 @@ var Cmd = &cobra.Command{
 func init() {
 	Cmd.Flags().String("reference", "", "reference tree (files to keep, never modified)")
 	Cmd.Flags().StringSlice("cleanup", nil, "trees to clean up (remove duplicates from); use alone for internal dedupe")
-	Cmd.Flags().String("mode", "hash", "dedup mode: path | path+size | filename+size | path+hash | hash | pixel-hash")
+	Cmd.Flags().String("mode", "hash", "dedup mode: path | path+size | filename+size | path+hash | hash | pixel-hash | perceptual-hash")
 	Cmd.Flags().String("move-to", "", "move duplicates to directory")
 	Cmd.Flags().String("out", "", "output report file")
 	Cmd.Flags().Bool("keep-empty-dirs", false, "keep empty directories (default: remove them after deduplication)")
 	Cmd.Flags().Bool("ignore-case", true, "case-insensitive path/filename matching (default: true)")
 	Cmd.Flags().Bool("partial-hash", false, "hash 3×1 MB segments (header+center+footer) instead of full files; fastest for large media; requires hash or path+hash mode")
 	Cmd.Flags().Bool("unsafe", false, "with --partial-hash: skip full-hash verification of matches (faster, near-zero false positive risk for photos/videos)")
+	Cmd.Flags().Int("threshold", 5, "perceptual-hash mode: max Hamming distance (0-64) between image hashes to count as a match; lower is stricter")
 }
