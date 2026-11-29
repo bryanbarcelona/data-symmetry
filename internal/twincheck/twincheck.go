@@ -249,6 +249,11 @@ Match strategies (--match):
   pixel       same decoded pixels (images only)
   perceptual  visually similar within --threshold (images only)
 
+JSON report (--json): a, b, match, case_sensitive, partial_hash, files_a,
+files_b, skipped_links_a, skipped_links_b, only_in_a, only_in_b (paths
+relative to their tree), identical, problems[{path, op, error}],
+elapsed_seconds. --show affects the text report and the exit status only.
+
 Exit status: 0 trees match, 1 differences found, 2 error or incomplete scan.`,
 	Example: `  ds twincheck -a /backup -b /live
   ds twincheck -a /backup -b /live --match smart --json

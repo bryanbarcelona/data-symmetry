@@ -14,9 +14,10 @@ The tool offers four primary commands, each designed for a specific file managem
 
 ### 1\. `junksweep`
 
-Finds and optionally deletes common temporary and junk files from a specified directory.
+Finds temporary and junk files under `--dir` and deletes them after one confirmation.
 
-  * **Target Files**: Identifies files matching patterns like Office temporary files (`~$$`), generic temporary files (`.tmp`), LibreOffice locks (`.~lock.`), backup copies (`.bak`), and system files like `Thumbs.db` and `.DS_Store`.
+  * **Junk files:** Office owner files (`~$*`), Word temp files (`~wrl*`), LibreOffice locks (`.~lock.*`), `*.tmp`, `*.bak`, `Thumbs.db` and `.DS_Store`. Matching is case-insensitive and anchored to the start, the end or the whole name, so `layout.tmpl` or `photo.bak.jpg` never match.
+  * **Safety:** the list is always shown first, with the same prompt, `--yes` and `--dry-run` rules as `dupekill`. Each file is re-checked right before deletion, and a file changed since the scan is skipped. Links and junctions are never followed.
 
 ### Shared matching engine
 
@@ -58,6 +59,8 @@ Deletes duplicate files, or moves them away with `--move-to`.
   * **Reference + cleanup**: files in `--cleanup` (repeatable) that duplicate a file in `--reference` are removed. The reference tree is never modified.
   * **Single tree**: with `--cleanup` alone, duplicates within that tree are removed, and the alphabetically first path of each group is kept.
 
+The old `--mode` and `--ignore-case` flags still work, with a deprecation notice. Use `--match` and `--case-sensitive` instead.
+
 **Safety:**
   * The plan is always shown first.
   * Nothing changes without a `y` at the single prompt, or `--yes`. Without a terminal and without `--yes`, the run is a dry run. `--dry-run` forces one.
@@ -68,12 +71,11 @@ Deletes duplicate files, or moves them away with `--move-to`.
 
 ### 4\. `cachewhack`
 
-System-wide cache-folder exterminator. Discovers and safely deletes (or empties) application and OS cache directories, freeing disk space without harming user data.
+Finds cache folders of browsers, editors and package managers and deletes them, or with `--empty` empties them. It takes no path: it searches only fixed locations for the current OS.
 
-  * **Auto-Discovery**: Chrome, Edge, VS Code, npm, pip, JetBrains IDEs, Adobe, OS temp folders, etc.
-  * **Cross-Platform**: Windows (`%LOCALAPPDATA%`, `%WINDIR%\Temp`), macOS (`~/Library/Caches`), Linux (`/tmp`, `~/.cache`).
-  * **Safety First**: Dry-run by default, depth-limited scanning, deny-list protection, interactive confirmation.
-  * **Flexible**: `--empty` flag wipes contents while preserving folder structure; concurrent workers for speed.
+  * **Locations:** Windows: `%LOCALAPPDATA%` (top level only), `%WINDIR%\Temp`, and the pip, npm, JetBrains, Teams, Chrome, Edge, VS Code and Adobe folders. macOS: `/Library/Caches/Adobe` and `~/Library/Caches`. Linux: `/tmp`, `/var/tmp` and `~/.cache`.
+  * **Matching:** a folder counts as a cache when its name matches a pattern such as `*cache*`, `gpucache`, `npm-cache`, `go-build` or `pip`. `Package Cache` and `SLStore` are never touched. `ds cachewhack --help` lists every location and pattern.
+  * **Safety:** the list and total size are always shown first, with the same prompt, `--yes` and `--dry-run` rules as `dupekill`. Folders in use, such as a running browser's cache, fail to delete and are reported. Close those programs first.
 
 -----
 
@@ -112,11 +114,14 @@ The main command is `ds`, followed by the desired sub-command.
 ### `ds junksweep` Examples
 
 ```bash
-# Scan a directory for junk files (dry-run)
-ds junksweep --dir /path/to/my-photo-archive
+# List junk files without deleting anything
+ds junksweep --dir /path/to/my-photo-archive --dry-run
 
-# Scan and save the list to an output file
-ds junksweep -d /path/to/my-photo-archive -o junk_files.txt
+# List them, then delete after one confirmation
+ds junksweep -d /path/to/my-photo-archive
+
+# Save the list to a file
+ds junksweep -d /path/to/my-photo-archive --dry-run -o junk_files.txt
 ```
 
 ### `ds twincheck` Examples
@@ -172,30 +177,30 @@ ds dupekill --reference /master/photos --cleanup /downloaded --match perceptual 
 
 ### Scripts and AI agents
 
-`twincheck` and `dupekill` behave predictably without a terminal:
+Every command behaves the same way without a terminal:
 
   * **Output:** the report goes to stdout (or `--out`). Status lines, warnings and prompts go to stderr. Progress bars only appear on a terminal.
-  * **`--json`:** a single machine-readable document. It includes `problems` (anything unreadable) and, for `dupekill`, the full plan, `applied` and per-file `results` (`processed`, `skipped` with reasons, `failed`).
-  * **`dupekill`:** never prompts without a terminal. It reports the plan and does nothing, unless `--yes` is given. Recommended agent flow: run with `--dry-run --json`, review the plan, then repeat with `--yes --json`.
+  * **`--json`:** the report as one JSON object. Each command's `--help` lists its fields. Every report includes `problems` (anything unreadable). The commands that delete also include the plan, `applied`, `not_applied_reason` and per-item `results` (done, `skipped` with reasons, `failed`).
+  * **Deleting:** without a terminal, nothing is deleted unless `--yes` is given; the plan is reported instead. Recommended agent flow: run with `--dry-run --json`, review the plan, then repeat with `--yes --json`.
   * **Exit status:**
     * `0`: success (for `twincheck`, the trees match).
     * `1`: `twincheck` found differences.
     * `2`: error, problems while scanning, or failed operations.
 
-`junksweep` and `cachewhack` only delete after an interactive confirmation. Without a terminal they abort.
-
 ### `ds cachewhack` Examples
 
 ```bash
-# Dry-run: see what would be deleted and how much space is reclaimable
+# See what would be deleted and how much space it frees
+ds cachewhack --dry-run
+
+# Delete the cache folders (prompts once)
 ds cachewhack
 
-# Actually delete the discovered cache folders (prompts for confirmation)
-ds cachewhack --force
-
-# Empty folders instead of deleting them (keeps directory structure)
-ds cachewhack -f -e
+# Empty them instead, keeping the folders themselves
+ds cachewhack --empty
 ```
+
+The old `--force` flag is no longer needed. It still works and prints a deprecation notice, since the plan is now always followed by a prompt.
 
 For full flag details on any command:
 

@@ -577,8 +577,14 @@ reference tree are removed; the reference tree is never modified. With
 --cleanup alone, duplicates within that one tree are removed, keeping the
 alphabetically first path of each group.
 
-Match strategies (--match), as in twincheck except smart:
-  path, path+size, name+size, path+hash, hash (default), pixel, perceptual
+Match strategies (--match): what makes two files duplicates
+  path        same relative path (no content check; identical layouts only)
+  path+size   same relative path and size
+  name+size   same file name and size, in any folder
+  path+hash   same relative path and content
+  hash        same content anywhere (default)
+  pixel       same decoded pixels (images only; ignores metadata/encoding)
+  perceptual  visually similar within --threshold (images only)
 
 Safety: the plan is always shown first. Nothing is changed without a "y" at
 the prompt or --yes; without a terminal and without --yes it is a dry run.
@@ -587,6 +593,14 @@ unchanged since the scan, not the reference itself) right before removal.
 --move-to keeps relative paths and never overwrites; across volumes it
 copies, verifies the copy's hash, then removes the original. Afterwards only
 directories that this run emptied are removed (--keep-empty-dirs to keep).
+
+JSON report (--json): reference (null for single-tree), cleanup, match,
+case_sensitive, partial_hash, action (delete | move), move_to,
+files_scanned, groups[{reference, size, duplicates}], duplicate_files,
+duplicate_bytes, applied, not_applied_reason, results{processed,
+skipped[{path, reason}], failed[{path, reason}], removed_dirs},
+problems[{path, op, error}], elapsed_seconds. results is null unless
+applied. Paths are absolute.
 
 Exit status: 0 success, 2 error, problems, or failed operations.`,
 	Example: `  ds dupekill --reference /master --cleanup /incoming --dry-run
