@@ -2,7 +2,7 @@
 
 Generated from Conventional Commits by commitizen (`cz bump`).
 
-## Unreleased
+## v0.8.0 (2026-11-29)
 
 ### Feat
 
