@@ -142,16 +142,30 @@ func parseFlags(cmd *cobra.Command) (*options, error) {
 }
 
 // canonical resolves a path to an absolute, symlink-free form for overlap
-// checks. A path that does not exist yet (a fresh --move-to) stays absolute.
+// checks. For a path that does not exist yet (a fresh --move-to), its
+// deepest existing ancestor is resolved and the rest re-appended, so aliases
+// such as macOS /var -> /private/var or Windows 8.3 short names still compare
+// equal to the resolved scan roots.
 func canonical(p string) (string, error) {
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return "", err
 	}
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		return real, nil
+	var rest []string
+	for dir := abs; ; {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			for i := len(rest) - 1; i >= 0; i-- {
+				real = filepath.Join(real, rest[i])
+			}
+			return real, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return abs, nil // nothing resolvable, not even the volume root
+		}
+		rest = append(rest, filepath.Base(dir))
+		dir = parent
 	}
-	return abs, nil
 }
 
 // within reports whether child is parent or lies inside it.

@@ -57,6 +57,21 @@ func TestCheckRootsRefusesOverlap(t *testing.T) {
 	}
 }
 
+func TestCanonicalResolvesMissingPathThroughExistingAncestor(t *testing.T) {
+	dir := t.TempDir() // aliased on macOS (/var) and Windows runners (8.3 names)
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := canonical(filepath.Join(dir, "missing", "deeper"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(real, "missing", "deeper"); got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}
+
 func TestUnsafeToRemove(t *testing.T) {
 	dir := t.TempDir()
 	ref := filepath.Join(dir, "ref.txt")
