@@ -3,10 +3,12 @@ on:
   push:
     tags: ["v*"]
 permissions:
-  contents: write
+  contents: read
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,3 +23,21 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  pypi:
+    # Wheels for `uvx data-symmetry`. Publishing uses PyPI trusted publishing:
+    # the PyPI project must list this repository, workflow `release.yml` and
+    # environment `pypi` as a trusted publisher. No API token is stored.
+    needs: release
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run packaging/build_wheels.py --version "${GITHUB_REF_NAME#v}"
+      - run: uv publish --trusted-publishing always dist/wheels/*.whl
