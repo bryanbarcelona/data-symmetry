@@ -1,3 +1,15 @@
+## v0.9.0 (2026-11-29)
+
+### Feat
+
+- **cli**: keep output lean when no terminal is attached
+- **cachewhack**: add --json, --yes and --dry-run; never delete without an answer
+- **junksweep**: add --json, --yes and --dry-run; match junk names exactly
+
+### Refactor
+
+- **cli**: share the confirmation prompt and size formatting
+
 ## v0.8.0 (2026-11-29)
 
 ### Feat
