@@ -8,10 +8,12 @@
 package cli
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"golang.org/x/term"
 )
@@ -76,6 +78,44 @@ func WriteJSON(w io.Writer, v any) error {
 	enc.SetIndent("", "  ")
 	enc.SetEscapeHTML(false)
 	return enc.Encode(v)
+}
+
+// Decide returns whether to apply a destructive plan of n items, and if not,
+// why. A dry run never applies; --yes applies without asking; otherwise the
+// question is asked on stderr, and without a terminal to ask on nothing is
+// applied.
+func Decide(n int, dryRun, yes bool, question string) (bool, string) {
+	switch {
+	case n == 0:
+		return false, ""
+	case dryRun:
+		return false, "dry run (--dry-run)"
+	case yes:
+		return true, ""
+	case !IsTerminal(os.Stdin):
+		return false, "stdin is not a terminal; re-run with --yes to apply"
+	}
+	Printf(os.Stderr, "\n%s [y/N]: ", question)
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	answer := strings.ToLower(strings.TrimSpace(line))
+	if answer == "y" || answer == "yes" {
+		return true, ""
+	}
+	return false, "declined at prompt"
+}
+
+// HumanBytes formats a byte count with binary units (KiB, MiB, ...).
+func HumanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 // Println writes a line, ignoring errors (report/log writers are best-effort

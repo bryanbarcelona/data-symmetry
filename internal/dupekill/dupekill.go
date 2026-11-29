@@ -4,7 +4,6 @@
 package dupekill
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -344,31 +343,15 @@ func run(cmd *cobra.Command, _ []string) error {
 
 // decide returns whether to apply the plan, and if not, why.
 func decide(o *options, n int) (bool, string) {
-	switch {
-	case n == 0:
-		return false, ""
-	case o.dryRun:
-		return false, "dry run (--dry-run)"
-	case o.yes:
-		return true, ""
-	case !cli.IsTerminal(os.Stdin):
-		return false, "stdin is not a terminal; re-run with --yes to apply"
-	}
-	verb := "delete"
+	verb := "Delete"
 	if o.moveTo != "" {
-		verb = "move"
+		verb = "Move"
 	}
 	where := ""
 	if o.outPath != "" {
 		where = " (listed in " + o.outPath + ")"
 	}
-	cli.Printf(os.Stderr, "\n%s %d duplicate files%s? [y/N]: ", capitalize(verb), n, where)
-	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	answer := strings.ToLower(strings.TrimSpace(line))
-	if answer == "y" || answer == "yes" {
-		return true, ""
-	}
-	return false, "declined at prompt"
+	return cli.Decide(n, o.dryRun, o.yes, fmt.Sprintf("%s %d duplicate files%s?", verb, n, where))
 }
 
 func applyGroups(groups []engine.Group, trees []*engine.Tree, o *options, log io.Writer) *results {
@@ -580,18 +563,7 @@ func capitalize(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
-func humanBytes(n int64) string {
-	const unit = 1024
-	if n < unit {
-		return fmt.Sprintf("%d B", n)
-	}
-	div, exp := int64(unit), 0
-	for m := n / unit; m >= unit; m /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
-}
+var humanBytes = cli.HumanBytes
 
 // Cmd is `ds dupekill` (alias `ds dedupe`).
 var Cmd = &cobra.Command{
