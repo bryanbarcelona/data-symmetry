@@ -1,0 +1,42 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+      - name: race detector
+        if: runner.os == 'Linux'
+        run: go test -race ./...
+
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: astral-sh/setup-uv@v6
+      - run: uvx ruff format --check packaging
+      - run: uvx ruff check --select E,F,W,I,UP,B,SIM packaging
+      - run: uvx ty check packaging
+      - run: uv run packaging/build_wheels.py --target linux/amd64
+      - name: smoke-test both entry points
+        run: |
+          whl=$(ls dist/wheels/*.whl)
+          uvx --isolated --from "$whl" data-symmetry --version
+          uvx --isolated --from "$whl" ds --version
