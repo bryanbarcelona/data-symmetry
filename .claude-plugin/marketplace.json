@@ -1,0 +1,13 @@
+{
+  "name": "data-symmetry",
+  "owner": {
+    "name": "bryanbarcelona"
+  },
+  "plugins": [
+    {
+      "name": "data-symmetry",
+      "source": "./plugin",
+      "description": "Teaches Claude to use `uvx data-symmetry` for comparing folder trees, removing duplicates, junk files and caches."
+    }
+  ]
+}

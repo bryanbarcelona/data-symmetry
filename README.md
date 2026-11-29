@@ -90,6 +90,15 @@ uv tool install data-symmetry                                      # keep `ds` o
 ```
 
 The PyPI wheels hold the native Go binary for Linux, macOS and Windows on x86-64 and ARM64. Python is only used to fetch them.
+### Claude Code skill
+
+So that Claude knows the tool and uses it safely (dry run first, `--yes` only after approval), install the bundled skill:
+
+```
+/plugin install data-symmetry --marketplace bryanbarcelona/data-symmetry
+```
+
+On older Claude Code versions: `/plugin marketplace add bryanbarcelona/data-symmetry`, then `/plugin install data-symmetry@data-symmetry`.
 
 ### Pre-built binaries
 

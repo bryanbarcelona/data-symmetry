@@ -1,0 +1,7 @@
+{
+  "name": "data-symmetry",
+  "description": "Teaches Claude to use `uvx data-symmetry` for comparing folder trees, removing duplicates, junk files and caches.",
+  "author": { "name": "bryanbarcelona" },
+  "repository": "https://github.com/bryanbarcelona/data-symmetry",
+  "license": "MIT"
+}
