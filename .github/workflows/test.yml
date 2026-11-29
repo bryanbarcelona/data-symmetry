@@ -34,7 +34,7 @@ jobs:
       - run: uvx ruff format --check packaging
       - run: uvx ruff check --select E,F,W,I,UP,B,SIM packaging
       - run: uvx ty check packaging
-      - run: uv run packaging/build_wheels.py --target linux/amd64
+      - run: uv run packaging/build_wheels.py --target linux/amd64 --version 0.0.0.dev0
       - name: smoke-test both entry points
         run: |
           whl=$(ls dist/wheels/*.whl)

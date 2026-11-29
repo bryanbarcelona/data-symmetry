@@ -14,6 +14,9 @@ both work without Go or any Python dependency on the target machine.
 
 Usage:
     uv run packaging/build_wheels.py [--version 0.8.0] [--target linux/amd64 ...]
+
+The version comes from the release tag on HEAD (the single source of truth)
+unless --version is given, e.g. a dev version for CI smoke tests.
 """
 
 from __future__ import annotations
@@ -22,7 +25,6 @@ import argparse
 import base64
 import hashlib
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -100,12 +102,17 @@ Source and documentation: https://github.com/bryanbarcelona/data-symmetry
 """
 
 
-def read_version() -> str:
-    text = (ROOT / "internal" / "build" / "version.go").read_text(encoding="utf-8")
-    match = re.search(r'Version\s*=\s*"([^"]+)"', text)
-    if not match:
-        sys.exit("could not read Version from internal/build/version.go")
-    return match.group(1)
+def tag_version() -> str:
+    """Return the version of the release tag on HEAD (the single source)."""
+    result = subprocess.run(
+        ["git", "describe", "--tags", "--exact-match", "--match", "v[0-9]*"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        sys.exit("HEAD has no release tag (vX.Y.Z); pass --version for a dev build")
+    return result.stdout.strip()
 
 
 def go_build(target: Target, version: str, out: Path) -> None:
@@ -207,7 +214,7 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "--version", help="package version (default: internal/build/version.go)"
+        "--version", help="package version (default: the release tag on HEAD)"
     )
     parser.add_argument(
         "--out", type=Path, default=ROOT / "dist" / "wheels", help="output directory"
@@ -220,7 +227,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    version = (args.version or read_version()).removeprefix("v")
+    version = (args.version or tag_version()).removeprefix("v")
     targets = [t for t in TARGETS if not args.target or t.key in args.target]
     args.out.mkdir(parents=True, exist_ok=True)
 
