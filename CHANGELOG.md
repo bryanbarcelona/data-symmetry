@@ -1,12 +1,12 @@
-# Changelog
-
-Generated from Conventional Commits by commitizen (`cz bump`).
-
 ## v0.8.0 (2026-11-29)
 
 ### Feat
 
 - **dupekill**: add perceptual-hash mode for resized and re-encoded images
+
+### Fix
+
+- **dupekill**: resolve aliased paths when checking --move-to for overlap
 
 ### Refactor
 
