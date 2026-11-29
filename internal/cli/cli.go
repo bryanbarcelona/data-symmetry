@@ -3,8 +3,10 @@
 //
 // Output contract (relied on by scripts and agents):
 //   - The report (text or --json) goes to stdout, or to --out.
-//   - Status lines, progress bars, warnings and prompts go to stderr.
-//   - Progress bars only appear when stderr is a terminal.
+//   - Status lines, progress bars and prompts go to stderr, and only when it
+//     is a terminal; errors and deprecation notices always do.
+//   - JSON is compact unless written to a terminal; empty optional fields
+//     are omitted.
 package cli
 
 import (
@@ -14,6 +16,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"golang.org/x/term"
 )
@@ -72,10 +75,26 @@ func Report(outPath string) (io.Writer, func() error, error) {
 	return f, f.Close, nil
 }
 
-// WriteJSON writes v as indented JSON followed by a newline.
+// Status returns where status lines go: stderr when it is a terminal, else
+// nowhere. Scripts and agents get only the report, deprecation notices and
+// errors; status lines would only repeat what the report says.
+func Status() io.Writer {
+	if IsTerminal(os.Stderr) {
+		return os.Stderr
+	}
+	return io.Discard
+}
+
+// Seconds rounds a duration to milliseconds, for reports.
+func Seconds(d time.Duration) float64 { return d.Round(time.Millisecond).Seconds() }
+
+// WriteJSON writes v as JSON followed by a newline: indented for a person at
+// a terminal, compact (fewer bytes and tokens) for files, pipes and agents.
 func WriteJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
+	if f, ok := w.(*os.File); ok && IsTerminal(f) {
+		enc.SetIndent("", "  ")
+	}
 	enc.SetEscapeHTML(false)
 	return enc.Encode(v)
 }

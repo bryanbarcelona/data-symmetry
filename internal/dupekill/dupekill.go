@@ -32,29 +32,27 @@ type outcome struct {
 
 type results struct {
 	Processed   []string  `json:"processed"`
-	Skipped     []outcome `json:"skipped"`
-	Failed      []outcome `json:"failed"`
-	RemovedDirs []string  `json:"removed_dirs"`
+	Skipped     []outcome `json:"skipped,omitempty"`
+	Failed      []outcome `json:"failed,omitempty"`
+	RemovedDirs []string  `json:"removed_dirs,omitempty"`
 }
 
 type report struct {
-	Tool           string           `json:"tool"`
-	Command        string           `json:"command"`
 	Version        string           `json:"version"`
-	Reference      *string          `json:"reference"` // null for single-tree dedupe
+	Reference      *string          `json:"reference,omitempty"` // absent for single-tree dedupe
 	Cleanup        []string         `json:"cleanup"`
 	Match          engine.Strategy  `json:"match"`
 	CaseSensitive  bool             `json:"case_sensitive"`
 	PartialHash    bool             `json:"partial_hash"`
 	Action         string           `json:"action"` // delete | move
-	MoveTo         *string          `json:"move_to"`
+	MoveTo         *string          `json:"move_to,omitempty"`
 	FilesScanned   int              `json:"files_scanned"`
 	Groups         []groupJSON      `json:"groups"`
 	DuplicateFiles int              `json:"duplicate_files"`
 	DuplicateBytes int64            `json:"duplicate_bytes"`
 	Applied        bool             `json:"applied"`
 	NotAppliedWhy  string           `json:"not_applied_reason,omitempty"`
-	Results        *results         `json:"results"`
+	Results        *results         `json:"results,omitempty"`
 	Problems       []engine.Problem `json:"problems"`
 	ElapsedSeconds float64          `json:"elapsed_seconds"`
 }
@@ -218,7 +216,7 @@ func run(cmd *cobra.Command, _ []string) error {
 	if err := checkRoots(o); err != nil {
 		return err
 	}
-	log := os.Stderr
+	log := cli.Status()
 	start := time.Now()
 
 	if o.match == engine.Path {
@@ -228,8 +226,8 @@ func run(cmd *cobra.Command, _ []string) error {
 	cli.Printf(log, "Finding duplicates with %s matching (case-sensitive: %v)\n", o.match, o.engine.CaseSensitive)
 
 	r := report{
-		Tool: "ds", Command: "dupekill", Version: build.Version,
-		Match: o.match, CaseSensitive: o.engine.CaseSensitive, PartialHash: o.engine.Partial,
+		Version: build.Version,
+		Match:   o.match, CaseSensitive: o.engine.CaseSensitive, PartialHash: o.engine.Partial,
 		Action: "delete", Groups: []groupJSON{},
 	}
 	if o.moveTo != "" {
@@ -318,7 +316,7 @@ func run(cmd *cobra.Command, _ []string) error {
 	}
 
 	r.Problems = o.engine.Problems.List()
-	r.ElapsedSeconds = time.Since(start).Seconds()
+	r.ElapsedSeconds = cli.Seconds(time.Since(start))
 	if o.asJSON {
 		err = cli.WriteJSON(w, r)
 	} else if len(r.Problems) > 0 {
@@ -594,13 +592,14 @@ unchanged since the scan, not the reference itself) right before removal.
 copies, verifies the copy's hash, then removes the original. Afterwards only
 directories that this run emptied are removed (--keep-empty-dirs to keep).
 
-JSON report (--json): reference (null for single-tree), cleanup, match,
-case_sensitive, partial_hash, action (delete | move), move_to,
-files_scanned, groups[{reference, size, duplicates}], duplicate_files,
-duplicate_bytes, applied, not_applied_reason, results{processed,
-skipped[{path, reason}], failed[{path, reason}], removed_dirs},
-problems[{path, op, error}], elapsed_seconds. results is null unless
-applied. Paths are absolute.
+JSON report (--json): version, reference? (absent for single-tree),
+cleanup, match, case_sensitive, partial_hash, action (delete | move),
+move_to?, files_scanned, groups[{reference, size, duplicates}],
+duplicate_files, duplicate_bytes, applied, not_applied_reason?,
+results?{processed, skipped?[{path, reason}], failed?[{path, reason}],
+removed_dirs?}, problems[{path, op, error}], elapsed_seconds. Paths are
+absolute. ? marks optional fields: omitted when empty, results when not
+applied.
 
 Exit status: 0 success, 2 error, problems, or failed operations.`,
 	Example: `  ds dupekill --reference /master --cleanup /incoming --dry-run

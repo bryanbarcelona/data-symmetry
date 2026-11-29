@@ -60,7 +60,7 @@ func match(name string) *pattern {
 }
 
 type junkFile struct {
-	Path    string `json:"path"`
+	Path    string `json:"path"` // relative to the root
 	Size    int64  `json:"size"`
 	Pattern string `json:"pattern"`
 	file    *engine.File
@@ -73,22 +73,19 @@ type outcome struct {
 
 type results struct {
 	Deleted []string  `json:"deleted"`
-	Skipped []outcome `json:"skipped"`
-	Failed  []outcome `json:"failed"`
+	Skipped []outcome `json:"skipped,omitempty"`
+	Failed  []outcome `json:"failed,omitempty"`
 }
 
 type report struct {
-	Tool           string           `json:"tool"`
-	Command        string           `json:"command"`
 	Version        string           `json:"version"`
 	Root           string           `json:"root"`
-	Patterns       []pattern        `json:"patterns"`
 	FilesScanned   int              `json:"files_scanned"`
 	Matches        []junkFile       `json:"matches"`
 	MatchBytes     int64            `json:"match_bytes"`
 	Applied        bool             `json:"applied"`
 	NotAppliedWhy  string           `json:"not_applied_reason,omitempty"`
-	Results        *results         `json:"results"`
+	Results        *results         `json:"results,omitempty"`
 	Problems       []engine.Problem `json:"problems"`
 	ElapsedSeconds float64          `json:"elapsed_seconds"`
 }
@@ -105,7 +102,7 @@ func run(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("--dir is required")
 	}
 
-	log := os.Stderr
+	log := cli.Status()
 	start := time.Now()
 	problems := &engine.Problems{}
 	opt := engine.Options{Workers: workers, Progress: cli.ProgressWriter(), Log: log, Problems: problems}
@@ -116,12 +113,12 @@ func run(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	r := report{
-		Tool: "ds", Command: "junksweep", Version: build.Version,
-		Root: tree.Root, Patterns: patterns, FilesScanned: len(tree.Files), Matches: []junkFile{},
+		Version: build.Version,
+		Root:    tree.Root, FilesScanned: len(tree.Files), Matches: []junkFile{},
 	}
 	for _, file := range tree.Files {
 		if p := match(filepath.Base(file.Rel)); p != nil {
-			r.Matches = append(r.Matches, junkFile{file.Abs, file.Size, p.Name, file})
+			r.Matches = append(r.Matches, junkFile{file.Rel, file.Size, p.Name, file})
 			r.MatchBytes += file.Size
 		}
 	}
@@ -154,7 +151,7 @@ func run(cmd *cobra.Command, _ []string) error {
 	}
 
 	r.Problems = problems.List()
-	r.ElapsedSeconds = time.Since(start).Seconds()
+	r.ElapsedSeconds = cli.Seconds(time.Since(start))
 	if asJSON {
 		err = cli.WriteJSON(w, r)
 	} else {
@@ -182,7 +179,7 @@ func deleteAll(files []junkFile) *results {
 			res.Skipped = append(res.Skipped, outcome{j.Path, reason})
 			continue
 		}
-		if err := os.Remove(j.Path); err != nil {
+		if err := os.Remove(j.file.Abs); err != nil {
 			res.Failed = append(res.Failed, outcome{j.Path, err.Error()})
 			continue
 		}
@@ -210,7 +207,7 @@ func writePlan(w io.Writer, r report) {
 		return
 	}
 	for _, m := range r.Matches {
-		cli.Println(w, m.Path)
+		cli.Println(w, m.file.Abs)
 	}
 	cli.Printf(w, "\nPlan: delete %d junk files (%s).\n", len(r.Matches), cli.HumanBytes(r.MatchBytes))
 }
@@ -257,10 +254,11 @@ the prompt or --yes; without a terminal and without --yes it is a dry run.
 Each file is re-checked right before deletion and skipped if it changed
 since the scan (e.g. an open document's lock file being rewritten).
 
-JSON report (--json): root, patterns, files_scanned, matches[{path, size,
-pattern}], match_bytes, applied, not_applied_reason, results{deleted,
-skipped[{path, reason}], failed[{path, reason}]}, problems[{path, op,
-error}], elapsed_seconds. results is null unless applied.
+JSON report (--json): version, root, files_scanned, matches[{path, size,
+pattern}], match_bytes, applied, not_applied_reason?, results?{deleted,
+skipped?[{path, reason}], failed?[{path, reason}]}, problems[{path, op,
+error}], elapsed_seconds. Paths are relative to root. ? marks optional
+fields: omitted when empty, results when not applied.
 
 Exit status: 0 success, 2 error, problems, or failed deletions.`,
 	Example: `  ds junksweep -d ~/Documents --dry-run

@@ -6,7 +6,6 @@ package twincheck
 import (
 	"fmt"
 	"io"
-	"os"
 	"time"
 
 	"github.com/bryanbarcelona/data-symmetry/internal/build"
@@ -16,8 +15,6 @@ import (
 )
 
 type report struct {
-	Tool           string           `json:"tool"`
-	Command        string           `json:"command"`
 	Version        string           `json:"version"`
 	A              string           `json:"a"`
 	B              string           `json:"b"`
@@ -114,7 +111,7 @@ func run(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("--threshold must be between 0 and 64")
 	}
 
-	log := os.Stderr
+	log := cli.Status()
 	problems := &engine.Problems{}
 	opt := engine.Options{
 		Workers:       workers,
@@ -146,8 +143,8 @@ func run(cmd *cobra.Command, _ []string) error {
 	}
 
 	r := report{
-		Tool: "ds", Command: "twincheck", Version: build.Version,
-		A: treeA.Root, B: treeB.Root, Match: match,
+		Version: build.Version,
+		A:       treeA.Root, B: treeB.Root, Match: match,
 		CaseSensitive: caseSensitive, PartialHash: partial,
 		FilesA: len(treeA.Files), FilesB: len(treeB.Files),
 		SkippedA: treeA.Skipped, SkippedB: treeB.Skipped,
@@ -156,7 +153,7 @@ func run(cmd *cobra.Command, _ []string) error {
 		Problems: problems.List(),
 	}
 	r.Identical = len(r.OnlyInA) == 0 && len(r.OnlyInB) == 0
-	r.ElapsedSeconds = time.Since(start).Seconds()
+	r.ElapsedSeconds = cli.Seconds(time.Since(start))
 
 	w, closeOut, err := cli.Report(outPath)
 	if err != nil {
@@ -249,7 +246,7 @@ Match strategies (--match):
   pixel       same decoded pixels (images only)
   perceptual  visually similar within --threshold (images only)
 
-JSON report (--json): a, b, match, case_sensitive, partial_hash, files_a,
+JSON report (--json): version, a, b, match, case_sensitive, partial_hash, files_a,
 files_b, skipped_links_a, skipped_links_b, only_in_a, only_in_b (paths
 relative to their tree), identical, problems[{path, op, error}],
 elapsed_seconds. --show affects the text report and the exit status only.

@@ -21,9 +21,10 @@ func main() {
 		Long: `Data-Symmetry: compare, deduplicate and tidy file trees.
 
 Conventions shared by every command:
-  - The report goes to stdout (or --out); status, progress and prompts go
-    to stderr. --json makes the report one JSON object; each command's
-    --help lists its fields.
+  - The report goes to stdout (or --out). Status, progress and prompts go
+    to stderr, and only when it is a terminal; errors always do.
+  - --json makes the report one JSON object (compact unless shown on a
+    terminal); each command's --help lists its fields.
   - Commands that delete show their plan first and then ask once. --yes
     skips the question, --dry-run never applies, and without a terminal
     and without --yes nothing is applied.

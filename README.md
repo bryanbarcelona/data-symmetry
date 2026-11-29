@@ -179,8 +179,8 @@ ds dupekill --reference /master/photos --cleanup /downloaded --match perceptual 
 
 Every command behaves the same way without a terminal:
 
-  * **Output:** the report goes to stdout (or `--out`). Status lines, warnings and prompts go to stderr. Progress bars only appear on a terminal.
-  * **`--json`:** the report as one JSON object. Each command's `--help` lists its fields. Every report includes `problems` (anything unreadable). The commands that delete also include the plan, `applied`, `not_applied_reason` and per-item `results` (done, `skipped` with reasons, `failed`).
+  * **Output:** the report goes to stdout (or `--out`). Status lines, progress bars and prompts go to stderr, and only when it is a terminal. Without one, stderr carries only errors and deprecation notices.
+  * **`--json`:** the report as one JSON object, compact unless it is printed to a terminal. Empty optional fields are omitted. Each command's `--help` lists its fields. Every report includes `problems` (anything unreadable). The commands that delete also include the plan, `applied`, `not_applied_reason` and, once applied, per-item `results` (done, `skipped` with reasons, `failed`).
   * **Deleting:** without a terminal, nothing is deleted unless `--yes` is given; the plan is reported instead. Recommended agent flow: run with `--dry-run --json`, review the plan, then repeat with `--yes --json`.
   * **Exit status:**
     * `0`: success (for `twincheck`, the trees match).

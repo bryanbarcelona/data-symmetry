@@ -218,23 +218,21 @@ type outcome struct {
 
 type results struct {
 	Processed []string  `json:"processed"`
-	Skipped   []outcome `json:"skipped"`
-	Failed    []outcome `json:"failed"`
+	Skipped   []outcome `json:"skipped,omitempty"`
+	Failed    []outcome `json:"failed,omitempty"`
 }
 
 type report struct {
-	Tool            string           `json:"tool"`
-	Command         string           `json:"command"`
 	Version         string           `json:"version"`
 	OS              string           `json:"os"`
 	Action          string           `json:"action"` // delete | empty
-	ScanRoots       []scanRoot       `json:"scan_roots"`
-	UnreadableRoots []string         `json:"unreadable_roots"`
+	ScanRoots       []scanRoot       `json:"-"`      // listed in --help
+	UnreadableRoots []string         `json:"unreadable_roots,omitempty"`
 	Targets         []target         `json:"targets"`
 	TotalBytes      int64            `json:"total_bytes"`
 	Applied         bool             `json:"applied"`
 	NotAppliedWhy   string           `json:"not_applied_reason,omitempty"`
-	Results         *results         `json:"results"`
+	Results         *results         `json:"results,omitempty"`
 	Problems        []engine.Problem `json:"problems"`
 	ElapsedSeconds  float64          `json:"elapsed_seconds"`
 }
@@ -247,11 +245,11 @@ func run(cmd *cobra.Command, _ []string) error {
 	asJSON, _ := f.GetBool("json")
 	outPath, _ := f.GetString("out")
 
-	log := os.Stderr
+	log := cli.Status()
 	start := time.Now()
 	problems := &engine.Problems{}
 	r := report{
-		Tool: "ds", Command: "cachewhack", Version: build.Version, OS: runtime.GOOS,
+		Version: build.Version, OS: runtime.GOOS,
 		Action: "delete", ScanRoots: systemScanRoots(), UnreadableRoots: []string{}, Targets: []target{},
 	}
 	if empty {
@@ -303,7 +301,7 @@ func run(cmd *cobra.Command, _ []string) error {
 	}
 
 	r.Problems = problems.List()
-	r.ElapsedSeconds = time.Since(start).Seconds()
+	r.ElapsedSeconds = cli.Seconds(time.Since(start))
 	if asJSON {
 		err = cli.WriteJSON(w, r)
 	} else if len(r.Problems) > 0 {
@@ -433,11 +431,11 @@ the prompt or --yes; without a terminal and without --yes it is a dry run.
 Close browsers and editors first: their caches in use fail to delete and
 are reported.
 
-JSON report (--json): os, action (delete | empty), scan_roots[{path,
-max_depth}], unreadable_roots, targets[{path, size, size_error}],
-total_bytes, applied, not_applied_reason, results{processed, skipped[{path,
-reason}], failed[{path, reason}]}, problems[{path, op, error}],
-elapsed_seconds. results is null unless applied.
+JSON report (--json): version, os, action (delete | empty),
+unreadable_roots?, targets[{path, size, size_error?}], total_bytes, applied,
+not_applied_reason?, results?{processed, skipped?[{path, reason}],
+failed?[{path, reason}]}, problems[{path, op, error}], elapsed_seconds.
+? marks optional fields: omitted when empty, results when not applied.
 
 Exit status: 0 success, 2 error, problems, or failed deletions.`,
 	Example: `  ds cachewhack --dry-run
