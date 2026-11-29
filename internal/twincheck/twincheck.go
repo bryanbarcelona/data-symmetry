@@ -1,570 +1,279 @@
+// Package twincheck implements `ds twincheck`: a read-only comparison of two
+// directory trees that lists the files of each tree with no counterpart in
+// the other.
 package twincheck
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
-	"sort"
-	"strings"
-	"sync"
 	"time"
 
+	"github.com/bryanbarcelona/data-symmetry/internal/build"
+	"github.com/bryanbarcelona/data-symmetry/internal/cli"
+	"github.com/bryanbarcelona/data-symmetry/internal/engine"
 	"github.com/spf13/cobra"
 )
 
-type FileMap map[string]int64
-
-// Normalize path for case-agnostic comparison
-func normalizePath(path string) string {
-	return strings.ToLower(path)
+type report struct {
+	Tool           string           `json:"tool"`
+	Command        string           `json:"command"`
+	Version        string           `json:"version"`
+	A              string           `json:"a"`
+	B              string           `json:"b"`
+	Match          engine.Strategy  `json:"match"`
+	CaseSensitive  bool             `json:"case_sensitive"`
+	PartialHash    bool             `json:"partial_hash"`
+	FilesA         int              `json:"files_a"`
+	FilesB         int              `json:"files_b"`
+	SkippedA       int64            `json:"skipped_links_a"`
+	SkippedB       int64            `json:"skipped_links_b"`
+	OnlyInA        []string         `json:"only_in_a"`
+	OnlyInB        []string         `json:"only_in_b"`
+	Identical      bool             `json:"identical"`
+	Problems       []engine.Problem `json:"problems"`
+	ElapsedSeconds float64          `json:"elapsed_seconds"`
 }
 
-func getFilesConcurrent(base string, caseSensitive bool) (FileMap, error) {
-	files := make(FileMap)
-	var mu sync.Mutex
-	var wg sync.WaitGroup
+func resolveMatch(cmd *cobra.Command) (engine.Strategy, error) {
+	f := cmd.Flags()
+	match, _ := f.GetString("match")
+	hash, _ := f.GetBool("hash")
+	hashMode, _ := f.GetString("hash-mode")
 
-	var scanDir func(string)
-	scanDir = func(current string) {
-		defer wg.Done()
-		entries, err := os.ReadDir(current)
-		if err != nil {
-			return
-		}
-		for _, entry := range entries {
-			fullPath := filepath.Join(current, entry.Name())
-			if entry.IsDir() {
-				wg.Add(1)
-				go scanDir(fullPath)
-			} else {
-				info, err := entry.Info()
-				if err != nil {
-					continue
-				}
-				rel, err := filepath.Rel(base, fullPath)
-				if err != nil {
-					continue
-				}
-				if !caseSensitive {
-					rel = normalizePath(rel)
-				}
-				mu.Lock()
-				files[rel] = info.Size()
-				mu.Unlock()
-			}
-		}
+	legacy := f.Changed("hash") || f.Changed("hash-mode")
+	if f.Changed("match") && legacy {
+		return "", fmt.Errorf("--match cannot be combined with --hash or --hash-mode")
 	}
-
-	wg.Add(1)
-	scanDir(base)
-	wg.Wait()
-	return files, nil
+	switch {
+	case f.Changed("hash-mode"):
+		legacyModes := map[string]engine.Strategy{"off": engine.Path, "smart": engine.Smart, "strict": engine.Hash}
+		s, ok := legacyModes[hashMode]
+		if !ok {
+			return "", fmt.Errorf("invalid --hash-mode %q (use: off, smart, strict)", hashMode)
+		}
+		return s, nil
+	case hash:
+		return engine.Smart, nil
+	}
+	return engine.ParseStrategy(match)
 }
 
-func hashFile(path string) (string, error) {
-	f, err := os.Open(path)
+func resolveShow(cmd *cobra.Command) (string, error) {
+	f := cmd.Flags()
+	show, _ := f.GetString("show")
+	if f.Changed("mode") {
+		if f.Changed("show") {
+			return "", fmt.Errorf("--mode is the old name of --show; use only --show")
+		}
+		mode, _ := f.GetString("mode")
+		legacy := map[string]string{"all": "all", "missing_a": "only-b", "missing_b": "only-a"}
+		s, ok := legacy[mode]
+		if !ok {
+			return "", fmt.Errorf("invalid --mode %q (use: all, missing_a, missing_b)", mode)
+		}
+		return s, nil
+	}
+	switch show {
+	case "all", "only-a", "only-b":
+		return show, nil
+	}
+	return "", fmt.Errorf("invalid --show %q (use: all, only-a, only-b)", show)
+}
+
+func run(cmd *cobra.Command, _ []string) error {
+	f := cmd.Flags()
+	dirA, _ := f.GetString("a")
+	dirB, _ := f.GetString("b")
+	outPath, _ := f.GetString("out")
+	asJSON, _ := f.GetBool("json")
+	caseSensitive, _ := f.GetBool("case-sensitive")
+	partial, _ := f.GetBool("partial-hash")
+	unsafe, _ := f.GetBool("unsafe")
+	threshold, _ := f.GetInt("threshold")
+	workers, _ := f.GetInt("workers")
+
+	if dirA == "" || dirB == "" {
+		return fmt.Errorf("both -a and -b are required")
+	}
+	match, err := resolveMatch(cmd)
 	if err != nil {
-		return "", err
+		return err
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	show, err := resolveShow(cmd)
+	if err != nil {
+		return err
 	}
-	return fmt.Sprintf("%x", h.Sum(nil)), nil
-}
-
-func hashFiles(base string, paths []string, caseSensitive bool) map[string]string {
-	if len(paths) == 0 {
-		return make(map[string]string)
+	if partial && !match.ReadsContent() {
+		return fmt.Errorf("--partial-hash applies only to hash, path+hash and smart matching")
 	}
-
-	numWorkers := 32 // adjust based on your system; 32 is safe for I/O
-	if len(paths) < numWorkers {
-		numWorkers = len(paths)
+	if unsafe && !partial {
+		return fmt.Errorf("--unsafe requires --partial-hash")
+	}
+	if threshold < 0 || threshold > 64 {
+		return fmt.Errorf("--threshold must be between 0 and 64")
 	}
 
-	jobs := make(chan string, len(paths))
-	results := make(chan struct {
-		path string
-		hash string
-	}, len(paths))
-
-	var wg sync.WaitGroup
-
-	// Launch workers
-	for i := 0; i < numWorkers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for rel := range jobs {
-				if h, err := hashFile(filepath.Join(base, rel)); err == nil {
-					resultPath := rel
-					if !caseSensitive {
-						resultPath = normalizePath(rel)
-					}
-					results <- struct {
-						path string
-						hash string
-					}{resultPath, h}
-				}
-			}
-		}()
-	}
-
-	// Send jobs
-	go func() {
-		for _, p := range paths {
-			jobs <- p
-		}
-		close(jobs)
-	}()
-
-	// Close results when workers are done
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	// Collect results
-	hashes := make(map[string]string)
-	for res := range results {
-		hashes[res.path] = res.hash
-	}
-
-	return hashes
-}
-
-func buildSizeMap(fm FileMap) map[int64][]string {
-	sizeMap := make(map[int64][]string)
-	for path, size := range fm {
-		sizeMap[size] = append(sizeMap[size], path)
-	}
-	return sizeMap
-}
-
-func output(outFile *os.File, s string) {
-	if outFile != nil {
-		fmt.Fprintln(outFile, s)
-	} else {
-		fmt.Println(s)
-	}
-}
-
-// === Mode: off ===
-func compareOff(filesA, filesB FileMap, mode string, outFile *os.File) {
-	var onlyA, onlyB []string
-	for path := range filesA {
-		if _, ok := filesB[path]; !ok {
-			onlyA = append(onlyA, path)
-		}
-	}
-	for path := range filesB {
-		if _, ok := filesA[path]; !ok {
-			onlyB = append(onlyB, path)
-		}
-	}
-	sort.Strings(onlyA)
-	sort.Strings(onlyB)
-
-	switch mode {
-	case "missing_a":
-		output(outFile, fmt.Sprintf("\n=== Files missing in Tree A (%d) ===", len(onlyB)))
-		for _, f := range onlyB {
-			output(outFile, f)
-		}
-	case "missing_b":
-		output(outFile, fmt.Sprintf("\n=== Files missing in Tree B (%d) ===", len(onlyA)))
-		for _, f := range onlyA {
-			output(outFile, f)
-		}
-	case "all":
-		if len(onlyA) > 0 {
-			output(outFile, fmt.Sprintf("\n=== Only in Tree A (%d) ===", len(onlyA)))
-			for _, f := range onlyA {
-				output(outFile, f)
-			}
-		}
-		if len(onlyB) > 0 {
-			output(outFile, fmt.Sprintf("\n=== Only in Tree B (%d) ===", len(onlyB)))
-			for _, f := range onlyB {
-				output(outFile, f)
-			}
-		}
-	}
-}
-
-// === Mode: smart (your preferred) ===
-func compareSmart(driveA, driveB string, mode string, outFile *os.File, caseSensitive bool) error {
-	output(outFile, fmt.Sprintf("Scanning %s...", driveA))
-	filesA, _ := getFilesConcurrent(driveA, caseSensitive)
-	output(outFile, fmt.Sprintf("Found %d files in %s", len(filesA), driveA))
-
-	output(outFile, fmt.Sprintf("Scanning %s...", driveB))
-	filesB, _ := getFilesConcurrent(driveB, caseSensitive)
-	output(outFile, fmt.Sprintf("Found %d files in %s", len(filesB), driveB))
-
-	var missingInB, missingInA []string
-	for path := range filesA {
-		if _, ok := filesB[path]; !ok {
-			missingInB = append(missingInB, path)
-		}
-	}
-	for path := range filesB {
-		if _, ok := filesA[path]; !ok {
-			missingInA = append(missingInA, path)
-		}
-	}
-
-	sizeMapB := buildSizeMap(filesB)
-	sizeMapA := buildSizeMap(filesA)
-
-	var trulyMissingInB, trulyMissingInA []string
-
-	// Process missingInB
-	if len(missingInB) > 0 {
-		missingBySize := make(map[int64][]string)
-		for _, p := range missingInB {
-			missingBySize[filesA[p]] = append(missingBySize[filesA[p]], p)
-		}
-
-		var toHashA, toHashB []string
-		for size, paths := range missingBySize {
-			if candidates, exists := sizeMapB[size]; exists && len(candidates) > 0 {
-				toHashA = append(toHashA, paths...)
-				toHashB = append(toHashB, candidates...)
-			} else {
-				trulyMissingInB = append(trulyMissingInB, paths...)
-			}
-		}
-
-		if len(toHashA) > 0 {
-			hashesA := hashFiles(driveA, toHashA, caseSensitive)
-			hashesB := hashFiles(driveB, toHashB, caseSensitive)
-			hashSetB := make(map[string]bool)
-			for _, h := range hashesB {
-				hashSetB[h] = true
-			}
-			for _, p := range toHashA {
-				if h, ok := hashesA[p]; ok {
-					if !hashSetB[h] {
-						trulyMissingInB = append(trulyMissingInB, p)
-					}
-				} else {
-					trulyMissingInB = append(trulyMissingInB, p)
-				}
-			}
-		}
-	}
-
-	// Process missingInA
-	if len(missingInA) > 0 {
-		missingBySize := make(map[int64][]string)
-		for _, p := range missingInA {
-			missingBySize[filesB[p]] = append(missingBySize[filesB[p]], p)
-		}
-
-		var toHashB2, toHashA2 []string
-		for size, paths := range missingBySize {
-			if candidates, exists := sizeMapA[size]; exists && len(candidates) > 0 {
-				toHashB2 = append(toHashB2, paths...)
-				toHashA2 = append(toHashA2, candidates...)
-			} else {
-				trulyMissingInA = append(trulyMissingInA, paths...)
-			}
-		}
-
-		if len(toHashB2) > 0 {
-			hashesB := hashFiles(driveB, toHashB2, caseSensitive)
-			hashesA := hashFiles(driveA, toHashA2, caseSensitive)
-			hashSetA := make(map[string]bool)
-			for _, h := range hashesA {
-				hashSetA[h] = true
-			}
-			for _, p := range toHashB2 {
-				if h, ok := hashesB[p]; ok {
-					if !hashSetA[h] {
-						trulyMissingInA = append(trulyMissingInA, p)
-					}
-				} else {
-					trulyMissingInA = append(trulyMissingInA, p)
-				}
-			}
-		}
-	}
-
-	sort.Strings(trulyMissingInB)
-	sort.Strings(trulyMissingInA)
-
-	switch mode {
-	case "missing_a":
-		output(outFile, fmt.Sprintf("\n=== Files missing in Tree A (%d) ===", len(trulyMissingInA)))
-		for _, f := range trulyMissingInA {
-			output(outFile, f)
-		}
-	case "missing_b":
-		output(outFile, fmt.Sprintf("\n=== Files missing in Tree B (%d) ===", len(trulyMissingInB)))
-		for _, f := range trulyMissingInB {
-			output(outFile, f)
-		}
-	case "all":
-		if len(trulyMissingInB) > 0 {
-			output(outFile, fmt.Sprintf("\n=== Only in Tree A (%d) ===", len(trulyMissingInB)))
-			for _, f := range trulyMissingInB {
-				output(outFile, f)
-			}
-		}
-		if len(trulyMissingInA) > 0 {
-			output(outFile, fmt.Sprintf("\n=== Only in Tree B (%d) ===", len(trulyMissingInA)))
-			for _, f := range trulyMissingInA {
-				output(outFile, f)
-			}
-		}
-	}
-	return nil
-}
-
-// === Mode: strict (global content search) ===
-func compareStrict(driveA, driveB string, mode string, outFile *os.File, caseSensitive bool) error {
-	output(outFile, fmt.Sprintf("Scanning %s...", driveA))
-	sizesA, _ := scanBySize(driveA, caseSensitive)
-	totalA := 0
-	for _, paths := range sizesA {
-		totalA += len(paths)
-	}
-	output(outFile, fmt.Sprintf("Found %d files in %s", totalA, driveA))
-
-	output(outFile, fmt.Sprintf("Scanning %s...", driveB))
-	sizesB, _ := scanBySize(driveB, caseSensitive)
-	totalB := 0
-	for _, paths := range sizesB {
-		totalB += len(paths)
-	}
-	output(outFile, fmt.Sprintf("Found %d files in %s", totalB, driveB))
-
-	// Now proceed with logic — no need to recompute totals
-	candidateSizes := make(map[int64]bool)
-	for size := range sizesA {
-		if len(sizesB[size]) > 0 {
-			candidateSizes[size] = true
-		}
-	}
-
-	var candidatesA, candidatesB []string
-	for size, paths := range sizesA {
-		if candidateSizes[size] {
-			candidatesA = append(candidatesA, paths...)
-		}
-	}
-	for size, paths := range sizesB {
-		if candidateSizes[size] {
-			candidatesB = append(candidatesB, paths...)
-		}
-	}
-
-	hashesA := hashFiles(driveA, candidatesA, caseSensitive)
-	hashesB := hashFiles(driveB, candidatesB, caseSensitive)
-
-	hashSetB := make(map[string]bool)
-	for _, h := range hashesB {
-		hashSetB[h] = true
-	}
-	hashSetA := make(map[string]bool)
-	for _, h := range hashesA {
-		hashSetA[h] = true
-	}
-
-	var onlyA, onlyB []string
-	for size, paths := range sizesA {
-		if len(sizesB[size]) == 0 {
-			onlyA = append(onlyA, paths...)
-		} else {
-			for _, path := range paths {
-				if h, ok := hashesA[path]; ok {
-					if !hashSetB[h] {
-						onlyA = append(onlyA, path)
-					}
-				} else {
-					onlyA = append(onlyA, path)
-				}
-			}
-		}
-	}
-	for size, paths := range sizesB {
-		if len(sizesA[size]) == 0 {
-			onlyB = append(onlyB, paths...)
-		} else {
-			for _, path := range paths {
-				if h, ok := hashesB[path]; ok {
-					if !hashSetA[h] {
-						onlyB = append(onlyB, path)
-					}
-				} else {
-					onlyB = append(onlyB, path)
-				}
-			}
-		}
-	}
-
-	sort.Strings(onlyA)
-	sort.Strings(onlyB)
-
-	switch mode {
-	case "missing_a":
-		output(outFile, fmt.Sprintf("\n=== Files missing in Tree A (%d) ===", len(onlyB)))
-		for _, f := range onlyB {
-			output(outFile, f)
-		}
-	case "missing_b":
-		output(outFile, fmt.Sprintf("\n=== Files missing in Tree B (%d) ===", len(onlyA)))
-		for _, f := range onlyA {
-			output(outFile, f)
-		}
-	case "all":
-		if len(onlyA) > 0 {
-			output(outFile, fmt.Sprintf("\n=== Only in Tree A (%d) ===", len(onlyA)))
-			for _, f := range onlyA {
-				output(outFile, f)
-			}
-		}
-		if len(onlyB) > 0 {
-			output(outFile, fmt.Sprintf("\n=== Only in Tree B (%d) ===", len(onlyB)))
-			for _, f := range onlyB {
-				output(outFile, f)
-			}
-		}
-	}
-	return nil
-}
-
-// Helper for strict mode
-func scanBySize(base string, caseSensitive bool) (map[int64][]string, error) {
-	groups := make(map[int64][]string)
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-
-	var scanDir func(string)
-	scanDir = func(current string) {
-		defer wg.Done()
-		entries, err := os.ReadDir(current)
-		if err != nil {
-			return
-		}
-		for _, entry := range entries {
-			fullPath := filepath.Join(current, entry.Name())
-			if entry.IsDir() {
-				wg.Add(1)
-				go scanDir(fullPath)
-			} else {
-				info, err := entry.Info()
-				if err != nil {
-					continue
-				}
-				rel, err := filepath.Rel(base, fullPath)
-				if err != nil {
-					continue
-				}
-				if !caseSensitive {
-					rel = normalizePath(rel)
-				}
-				mu.Lock()
-				groups[info.Size()] = append(groups[info.Size()], rel)
-				mu.Unlock()
-			}
-		}
-	}
-
-	wg.Add(1)
-	scanDir(base)
-	wg.Wait()
-	return groups, nil
-}
-
-// === Main run ===
-func run(cmd *cobra.Command, args []string) error {
-	driveA, _ := cmd.Flags().GetString("a")
-	driveB, _ := cmd.Flags().GetString("b")
-	mode, _ := cmd.Flags().GetString("mode")
-	outPath, _ := cmd.Flags().GetString("out")
-	useHashFlag, _ := cmd.Flags().GetBool("hash")
-	hashMode, _ := cmd.Flags().GetString("hash-mode")
-	caseSensitive, _ := cmd.Flags().GetBool("case-sensitive")
-
-	// Resolve effective mode
-	effectiveMode := "off"
-	if useHashFlag {
-		effectiveMode = "smart" // --hash implies smart
-	}
-	if hashMode != "" {
-		effectiveMode = hashMode
-	}
-
-	if driveA == "" || driveB == "" {
-		return fmt.Errorf("both -a and -b flags are required")
-	}
-
-	var outFile *os.File
-	if outPath != "" {
-		var err error
-		outFile, err = os.Create(outPath)
-		if err != nil {
-			return err
-		}
-		defer outFile.Close()
-	}
-
-	if !caseSensitive {
-		output(outFile, "Running in case-insensitive mode (paths normalized to lowercase)")
-	} else {
-		output(outFile, "Running in case-sensitive mode")
+	log := os.Stderr
+	problems := &engine.Problems{}
+	opt := engine.Options{
+		Workers:       workers,
+		CaseSensitive: caseSensitive,
+		Partial:       partial,
+		SkipVerify:    unsafe,
+		Threshold:     threshold,
+		Progress:      cli.ProgressWriter(),
+		Log:           log,
+		Problems:      problems,
 	}
 
 	start := time.Now()
-	var err error
-	switch effectiveMode {
-	case "off":
-		output(outFile, "Running in 'off' mode: path+size only (no hashing).")
-		output(outFile, fmt.Sprintf("Scanning %s...", driveA))
-		filesA, _ := getFilesConcurrent(driveA, caseSensitive)
-		output(outFile, fmt.Sprintf("Found %d files in %s", len(filesA), driveA))
-
-		output(outFile, fmt.Sprintf("Scanning %s...", driveB))
-		filesB, _ := getFilesConcurrent(driveB, caseSensitive)
-		output(outFile, fmt.Sprintf("Found %d files in %s", len(filesB), driveB))
-		compareOff(filesA, filesB, mode, outFile)
-	case "smart":
-		output(outFile, "Running in 'smart' mode: hashing only missing-by-path files.")
-		err = compareSmart(driveA, driveB, mode, outFile, caseSensitive)
-	case "strict":
-		output(outFile, "Running in 'strict' mode: global content comparison (may be slow).")
-		err = compareStrict(driveA, driveB, mode, outFile, caseSensitive)
-	default:
-		return fmt.Errorf("invalid hash-mode: %s (use: off, smart, strict)", effectiveMode)
+	cli.Printf(log, "Comparing with %s matching (case-sensitive: %v)\n", match, caseSensitive)
+	treeA, err := engine.Walk(dirA, opt)
+	if err != nil {
+		return fmt.Errorf("tree A: %w", err)
 	}
+	cli.Printf(log, "Found %d files in %s\n", len(treeA.Files), treeA.Root)
+	treeB, err := engine.Walk(dirB, opt)
+	if err != nil {
+		return fmt.Errorf("tree B: %w", err)
+	}
+	cli.Printf(log, "Found %d files in %s\n", len(treeB.Files), treeB.Root)
 
+	pairs, err := engine.Cross(treeA.Files, treeB.Files, match, opt)
 	if err != nil {
 		return err
 	}
 
-	elapsed := time.Since(start)
-	output(outFile, fmt.Sprintf("\nDone in %v (read-only scan complete).\n", elapsed))
+	r := report{
+		Tool: "ds", Command: "twincheck", Version: build.Version,
+		A: treeA.Root, B: treeB.Root, Match: match,
+		CaseSensitive: caseSensitive, PartialHash: partial,
+		FilesA: len(treeA.Files), FilesB: len(treeB.Files),
+		SkippedA: treeA.Skipped, SkippedB: treeB.Skipped,
+		OnlyInA:  unmatchedRel(treeA.Files, pairs),
+		OnlyInB:  unmatchedRel(treeB.Files, pairs),
+		Problems: problems.List(),
+	}
+	r.Identical = len(r.OnlyInA) == 0 && len(r.OnlyInB) == 0
+	r.ElapsedSeconds = time.Since(start).Seconds()
+
+	w, closeOut, err := cli.Report(outPath)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		err = cli.WriteJSON(w, r)
+	} else {
+		writeText(w, r, show)
+	}
+	if cerr := closeOut(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+
+	if skipped := r.SkippedA + r.SkippedB; skipped > 0 {
+		cli.Printf(log, "Skipped %d links, junctions or special files (never followed)\n", skipped)
+	}
+	cli.Printf(log, "Done in %v (read-only).\n", time.Since(start).Round(time.Millisecond))
+
+	if len(r.Problems) > 0 {
+		cli.Printf(log, "warning: %d problems; results may be incomplete\n", len(r.Problems))
+		return cli.Exit(cli.ExitError)
+	}
+	differs := (show != "only-b" && len(r.OnlyInA) > 0) || (show != "only-a" && len(r.OnlyInB) > 0)
+	if differs {
+		return cli.Exit(cli.ExitDifferences)
+	}
 	return nil
 }
 
+func unmatchedRel(files []*engine.File, pairs map[*engine.File]*engine.File) []string {
+	out := []string{}
+	for _, f := range files {
+		if _, ok := pairs[f]; !ok {
+			out = append(out, f.Rel)
+		}
+	}
+	return out // files are sorted by Rel
+}
+
+func writeText(w io.Writer, r report, show string) {
+	section := func(title string, paths []string) {
+		cli.Printf(w, "\n=== %s (%d) ===\n", title, len(paths))
+		for _, p := range paths {
+			cli.Println(w, p)
+		}
+	}
+	switch show {
+	case "only-a":
+		section("Only in Tree A", r.OnlyInA)
+	case "only-b":
+		section("Only in Tree B", r.OnlyInB)
+	default:
+		if len(r.OnlyInA) > 0 {
+			section("Only in Tree A", r.OnlyInA)
+		}
+		if len(r.OnlyInB) > 0 {
+			section("Only in Tree B", r.OnlyInB)
+		}
+		if r.Identical {
+			cli.Println(w, "No differences.")
+		}
+	}
+	if len(r.Problems) > 0 {
+		cli.Printf(w, "\n=== Problems (%d): results may be incomplete ===\n", len(r.Problems))
+		for _, p := range r.Problems {
+			cli.Printf(w, "%s: %s: %s\n", p.Op, p.Path, p.Error)
+		}
+	}
+}
+
+// Cmd is `ds twincheck` (alias `ds compare`).
 var Cmd = &cobra.Command{
-	Use:   "twincheck",
-	Short: "Compare two directory trees with configurable hash behavior",
-	RunE:  run,
+	Use:     "twincheck",
+	Aliases: []string{"compare"},
+	Short:   "Compare two directory trees (read-only)",
+	Long: `Compare two directory trees and list the files of each tree that have no
+counterpart in the other. Never modifies anything.
+
+Match strategies (--match):
+  path        same relative path
+  path+size   same relative path and size (default)
+  name+size   same file name and size, in any folder
+  path+hash   same relative path and content
+  hash        same content anywhere (catches renames and moves)
+  smart       path+size, else same content anywhere
+  pixel       same decoded pixels (images only)
+  perceptual  visually similar within --threshold (images only)
+
+Exit status: 0 trees match, 1 differences found, 2 error or incomplete scan.`,
+	Example: `  ds twincheck -a /backup -b /live
+  ds twincheck -a /backup -b /live --match smart --json
+  ds compare -a /old-phone -b /new-phone --match hash --partial-hash --show only-a`,
+	Args: cobra.NoArgs,
+	RunE: run,
 }
 
 func init() {
-	Cmd.Flags().StringP("a", "a", "", "path to Drive A (required)")
-	Cmd.Flags().StringP("b", "b", "", "path to Drive B (required)")
-	Cmd.Flags().StringP("mode", "m", "all", "comparison mode: all | missing_a | missing_b")
-	Cmd.Flags().StringP("out", "o", "", "optional output file")
-	Cmd.Flags().BoolP("hash", "H", false, "shorthand for --hash-mode=smart")
-	Cmd.Flags().String("hash-mode", "off", "hashing behavior: off | smart | strict")
-	Cmd.Flags().Bool("case-sensitive", false, "enable case-sensitive path comparison (default is case-insensitive)")
+	f := Cmd.Flags()
+	f.StringP("a", "a", "", "tree A (required)")
+	f.StringP("b", "b", "", "tree B (required)")
+	f.String("match", string(engine.PathSize), "match strategy (see above)")
+	f.BoolP("hash", "H", false, "shorthand for --match smart")
+	f.StringP("show", "s", "all", "what to list: all | only-a | only-b")
+	f.StringP("out", "o", "", "write the report to this file instead of stdout")
+	f.Bool("json", false, "write the report as JSON")
+	f.Bool("case-sensitive", false, "compare paths case-sensitively (default: case-insensitive)")
+	f.Bool("partial-hash", false, "hash 3x1 MB segments first, verify matches with a full hash (hash, path+hash, smart)")
+	f.Bool("unsafe", false, "with --partial-hash: skip the full-hash verification")
+	f.Int("threshold", 5, "perceptual: max Hamming distance (0-64); lower is stricter")
+	f.Int("workers", engine.DefaultWorkers, "concurrent file readers")
+
+	f.String("hash-mode", "", "")
+	_ = f.MarkDeprecated("hash-mode", "use --match (off=path, smart=smart, strict=hash)")
+	f.StringP("mode", "m", "", "")
+	_ = f.MarkDeprecated("mode", "use --show (missing_a=only-b, missing_b=only-a)")
 }

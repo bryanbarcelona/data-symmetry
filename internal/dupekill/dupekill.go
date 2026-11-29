@@ -1,828 +1,634 @@
+// Package dupekill implements `ds dupekill`: remove (or move away) files in
+// cleanup trees that duplicate a file in a reference tree, or duplicates
+// within a single tree.
 package dupekill
 
 import (
 	"bufio"
-	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/schollz/progressbar/v3"
+	"github.com/bryanbarcelona/data-symmetry/internal/build"
+	"github.com/bryanbarcelona/data-symmetry/internal/cli"
+	"github.com/bryanbarcelona/data-symmetry/internal/engine"
 	"github.com/spf13/cobra"
 )
 
-type Mode string
-
-const (
-	ModePathOnly       Mode = "path"
-	ModePathSize       Mode = "path+size"
-	ModePathHash       Mode = "path+hash"
-	ModeHashOnly       Mode = "hash"
-	ModeFilenameSize   Mode = "filename+size"
-	ModePixelHash      Mode = "pixel-hash"
-	ModePerceptualHash Mode = "perceptual-hash"
-)
-
-const (
-	partialSegmentSize = 1 * 1024 * 1024        // 1 MB per segment
-	partialThreshold   = 3 * partialSegmentSize // files below this are fully hashed
-)
-
-type file struct {
-	root              string
-	rel               string
-	abs               string
-	size              int64
-	hash              string
-	isImage           bool
-	width             int
-	height            int
-	pixelHash         string
-	perceptualHash    uint64
-	hasPerceptualHash bool
+type groupJSON struct {
+	Reference  string   `json:"reference"`
+	Size       int64    `json:"size"`
+	Duplicates []string `json:"duplicates"`
 }
 
-type duplicate struct {
-	reference *file
-	cleanup   []*file
+type outcome struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
-func normalizeForComparison(s string, ignoreCase bool) string {
-	if ignoreCase {
-		return strings.ToLower(s)
-	}
-	return s
+type results struct {
+	Processed   []string  `json:"processed"`
+	Skipped     []outcome `json:"skipped"`
+	Failed      []outcome `json:"failed"`
+	RemovedDirs []string  `json:"removed_dirs"`
 }
 
-func scanTree(root string, out io.Writer) ([]*file, error) {
-	var files []*file
-	var mu sync.Mutex
-	var wg sync.WaitGroup
+type report struct {
+	Tool           string           `json:"tool"`
+	Command        string           `json:"command"`
+	Version        string           `json:"version"`
+	Reference      *string          `json:"reference"` // null for single-tree dedupe
+	Cleanup        []string         `json:"cleanup"`
+	Match          engine.Strategy  `json:"match"`
+	CaseSensitive  bool             `json:"case_sensitive"`
+	PartialHash    bool             `json:"partial_hash"`
+	Action         string           `json:"action"` // delete | move
+	MoveTo         *string          `json:"move_to"`
+	FilesScanned   int              `json:"files_scanned"`
+	Groups         []groupJSON      `json:"groups"`
+	DuplicateFiles int              `json:"duplicate_files"`
+	DuplicateBytes int64            `json:"duplicate_bytes"`
+	Applied        bool             `json:"applied"`
+	NotAppliedWhy  string           `json:"not_applied_reason,omitempty"`
+	Results        *results         `json:"results"`
+	Problems       []engine.Problem `json:"problems"`
+	ElapsedSeconds float64          `json:"elapsed_seconds"`
+}
 
-	if !strings.HasSuffix(root, string(filepath.Separator)) {
-		root += string(filepath.Separator)
-	}
+type options struct {
+	reference     string
+	cleanup       []string
+	match         engine.Strategy
+	moveTo        string
+	keepEmptyDirs bool
+	dryRun        bool
+	yes           bool
+	asJSON        bool
+	outPath       string
+	engine        engine.Options
+}
 
-	bar := progressbar.NewOptions64(-1,
-		progressbar.OptionSetDescription("Scanning "+root),
-		progressbar.OptionSetWriter(out),
-		progressbar.OptionShowCount(),
-		progressbar.OptionSpinnerType(14),
-		progressbar.OptionSetTheme(progressbar.Theme{
-			Saucer:        "█",
-			SaucerHead:    "█",
-			SaucerPadding: "░",
-			BarStart:      "|",
-			BarEnd:        "|",
-		}),
-	)
-	defer bar.Finish()
+func parseFlags(cmd *cobra.Command) (*options, error) {
+	f := cmd.Flags()
+	o := &options{}
+	o.reference, _ = f.GetString("reference")
+	o.cleanup, _ = f.GetStringSlice("cleanup")
+	o.moveTo, _ = f.GetString("move-to")
+	o.keepEmptyDirs, _ = f.GetBool("keep-empty-dirs")
+	o.dryRun, _ = f.GetBool("dry-run")
+	o.yes, _ = f.GetBool("yes")
+	o.asJSON, _ = f.GetBool("json")
+	o.outPath, _ = f.GetString("out")
 
-	var scanDir func(string)
-	scanDir = func(current string) {
-		defer wg.Done()
-		entries, err := os.ReadDir(current)
-		if err != nil {
-			return
+	matchName, _ := f.GetString("match")
+	if f.Changed("mode") {
+		if f.Changed("match") {
+			return nil, fmt.Errorf("--mode is the old name of --match; use only --match")
 		}
-		for _, entry := range entries {
-			fullPath := filepath.Join(current, entry.Name())
-			if entry.IsDir() {
-				wg.Add(1)
-				go scanDir(fullPath)
-			} else {
-				info, err := entry.Info()
-				if err != nil {
-					continue
-				}
-				rel, err := filepath.Rel(root, fullPath)
-				if err != nil {
-					continue
-				}
-				mu.Lock()
-				files = append(files, &file{
-					root: root,
-					rel:  rel,
-					abs:  fullPath,
-					size: info.Size(),
-				})
-				mu.Unlock()
-				bar.Add(1)
-			}
+		matchName, _ = f.GetString("mode")
+	}
+	match, err := engine.ParseStrategy(matchName)
+	if err != nil {
+		return nil, err
+	}
+	o.match = match
+
+	caseSensitive, _ := f.GetBool("case-sensitive")
+	if f.Changed("ignore-case") {
+		if f.Changed("case-sensitive") {
+			return nil, fmt.Errorf("--ignore-case is the old inverse of --case-sensitive; use only --case-sensitive")
 		}
+		ignoreCase, _ := f.GetBool("ignore-case")
+		caseSensitive = !ignoreCase
+	}
+	partial, _ := f.GetBool("partial-hash")
+	unsafe, _ := f.GetBool("unsafe")
+	threshold, _ := f.GetInt("threshold")
+	workers, _ := f.GetInt("workers")
+
+	switch {
+	case len(o.cleanup) == 0:
+		return nil, fmt.Errorf("--cleanup is required (alone for single-tree dedupe, or with --reference)")
+	case o.reference == "" && len(o.cleanup) > 1:
+		return nil, fmt.Errorf("single-tree dedupe takes exactly one --cleanup directory")
+	case o.dryRun && o.yes:
+		return nil, fmt.Errorf("--dry-run and --yes are mutually exclusive")
+	case match == engine.Smart:
+		return nil, fmt.Errorf("smart matching is for twincheck; for dupekill use hash (or path+hash)")
+	case partial && !match.ReadsContent():
+		return nil, fmt.Errorf("--partial-hash applies only to hash and path+hash matching")
+	case unsafe && !partial:
+		return nil, fmt.Errorf("--unsafe requires --partial-hash")
+	case threshold < 0 || threshold > 64:
+		return nil, fmt.Errorf("--threshold must be between 0 and 64")
 	}
 
-	wg.Add(1)
-	scanDir(root)
-	wg.Wait()
-	return files, nil
+	o.engine = engine.Options{
+		Workers:       workers,
+		CaseSensitive: caseSensitive,
+		Partial:       partial,
+		SkipVerify:    unsafe,
+		Threshold:     threshold,
+		Progress:      cli.ProgressWriter(),
+		Log:           os.Stderr,
+		Problems:      &engine.Problems{},
+	}
+	return o, nil
 }
 
-func hashFiles(files []*file, partial bool, out io.Writer) {
-	type job struct {
-		index int
-		file  *file
-	}
-
-	if len(files) == 0 {
-		return
-	}
-
-	bar := progressbar.NewOptions64(int64(len(files)),
-		progressbar.OptionSetDescription("Computing file hashes"),
-		progressbar.OptionSetWriter(out),
-		progressbar.OptionShowCount(),
-		progressbar.OptionSetTheme(progressbar.Theme{
-			Saucer:        "█",
-			SaucerHead:    "█",
-			SaucerPadding: "░",
-			BarStart:      "|",
-			BarEnd:        "|",
-		}),
-	)
-	defer bar.Finish()
-
-	jobs := make(chan job, len(files))
-	results := make(chan struct {
-		index int
-		hash  string
-	}, len(files))
-
-	var wg sync.WaitGroup
-	numWorkers := 32
-	if len(files) < numWorkers {
-		numWorkers = len(files)
-	}
-
-	for i := 0; i < numWorkers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for job := range jobs {
-				var hash string
-				var err error
-				if partial {
-					hash, err = computePartialHash(job.file.abs, job.file.size)
-				} else {
-					hash, err = computeHash(job.file.abs)
-				}
-				if err == nil {
-					results <- struct {
-						index int
-						hash  string
-					}{job.index, hash}
-				}
-				bar.Add(1)
-			}
-		}()
-	}
-
-	go func() {
-		for i, f := range files {
-			jobs <- job{index: i, file: f}
-		}
-		close(jobs)
-	}()
-
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	for result := range results {
-		files[result.index].hash = result.hash
-	}
-}
-
-func computeHash(path string) (string, error) {
-	f, err := os.Open(path)
+// canonical resolves a path to an absolute, symlink-free form for overlap
+// checks. A path that does not exist yet (a fresh --move-to) stays absolute.
+func canonical(p string) (string, error) {
+	abs, err := filepath.Abs(p)
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real, nil
 	}
-	return fmt.Sprintf("%x", h.Sum(nil)), nil
+	return abs, nil
 }
 
-// computePartialHash hashes three 1 MB segments (header, center, footer) for
-// files at or above partialThreshold, falling back to a full hash for smaller files.
-func computePartialHash(path string, size int64) (string, error) {
-	if size < partialThreshold {
-		return computeHash(path)
-	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	h := sha256.New()
-	buf := make([]byte, partialSegmentSize)
-
-	// Header: first 1 MB
-	if _, err := io.ReadFull(f, buf); err != nil {
-		return computeHash(path)
-	}
-	h.Write(buf)
-
-	// Center: 1 MB from exact midpoint
-	mid := size/2 - partialSegmentSize/2
-	if _, err := f.Seek(mid, io.SeekStart); err != nil {
-		return computeHash(path)
-	}
-	if _, err := io.ReadFull(f, buf); err != nil {
-		return computeHash(path)
-	}
-	h.Write(buf)
-
-	// Footer: last 1 MB
-	if _, err := f.Seek(-int64(partialSegmentSize), io.SeekEnd); err != nil {
-		return computeHash(path)
-	}
-	if _, err := io.ReadFull(f, buf); err != nil {
-		return computeHash(path)
-	}
-	h.Write(buf)
-
-	return fmt.Sprintf("%x", h.Sum(nil)), nil
+// within reports whether child is parent or lies inside it.
+func within(child, parent string) bool {
+	rel, err := filepath.Rel(parent, child)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func findDuplicates(referenceFiles, cleanupFiles []*file, mode Mode, ignoreCase bool, partial, unsafePartial bool, out *os.File) []duplicate {
-	fmt.Fprintf(out, "Finding duplicates using %s mode (case-insensitive: %v)...\n", mode, ignoreCase)
-	if partial {
-		if unsafePartial {
-			fmt.Fprintln(out, "Partial hash mode: 3×1 MB segments — verification SKIPPED (--unsafe)")
-		} else {
-			fmt.Fprintln(out, "Partial hash mode: 3×1 MB segments — full-hash verify enabled")
-		}
+// checkRoots refuses layouts where a file could be matched against itself
+// or where moved duplicates would land inside a scanned tree.
+func checkRoots(o *options) error {
+	var roots []string
+	if o.reference != "" {
+		roots = append(roots, o.reference)
 	}
-
-	if mode == ModePathHash || mode == ModeHashOnly {
-		fmt.Fprintln(out, "Computing file hashes...")
-
-		if mode == ModeHashOnly {
-			// Size pre-filter: only hash files whose size appears in both trees.
-			cleanupSizes := make(map[int64]bool, len(cleanupFiles))
-			for _, f := range cleanupFiles {
-				cleanupSizes[f.size] = true
-			}
-			var filteredRef []*file
-			for _, f := range referenceFiles {
-				if cleanupSizes[f.size] {
-					filteredRef = append(filteredRef, f)
-				}
-			}
-			refSizes := make(map[int64]bool, len(filteredRef))
-			for _, f := range filteredRef {
-				refSizes[f.size] = true
-			}
-			var filteredCleanup []*file
-			for _, f := range cleanupFiles {
-				if refSizes[f.size] {
-					filteredCleanup = append(filteredCleanup, f)
-				}
-			}
-			fmt.Fprintf(out, "Size pre-filter: hashing %d/%d reference, %d/%d cleanup files\n",
-				len(filteredRef), len(referenceFiles), len(filteredCleanup), len(cleanupFiles))
-			hashFiles(filteredRef, partial, os.Stdout)
-			hashFiles(filteredCleanup, partial, os.Stdout)
-		} else {
-			hashFiles(referenceFiles, partial, os.Stdout)
-			hashFiles(cleanupFiles, partial, os.Stdout)
-		}
-	} else if mode == ModePixelHash {
-		filteredRef, filteredCleanup := filterByDimensions(referenceFiles, cleanupFiles, out)
-		fmt.Fprintln(out, "Computing pixel hashes...")
-		hashImages(filteredRef, os.Stdout)
-		hashImages(filteredCleanup, os.Stdout)
-	}
-
-	referenceIndex := make(map[string]*file)
-	switch mode {
-	case ModePathOnly:
-		for _, f := range referenceFiles {
-			key := normalizeForComparison(f.rel, ignoreCase)
-			referenceIndex[key] = f
-		}
-	case ModePathSize:
-		for _, f := range referenceFiles {
-			key := normalizeForComparison(f.rel, ignoreCase) + "|" + fmt.Sprintf("%d", f.size)
-			referenceIndex[key] = f
-		}
-	case ModeFilenameSize:
-		for _, f := range referenceFiles {
-			key := normalizeForComparison(filepath.Base(f.rel), ignoreCase) + "|" + fmt.Sprintf("%d", f.size)
-			referenceIndex[key] = f
-		}
-	case ModePathHash:
-		for _, f := range referenceFiles {
-			if f.hash != "" {
-				key := normalizeForComparison(f.rel, ignoreCase) + "|" + f.hash
-				referenceIndex[key] = f
-			}
-		}
-	case ModeHashOnly:
-		for _, f := range referenceFiles {
-			if f.hash != "" {
-				referenceIndex[f.hash] = f
-			}
-		}
-	case ModePixelHash:
-		for _, f := range referenceFiles {
-			if f.pixelHash != "" {
-				referenceIndex[f.pixelHash] = f
-			}
-		}
-	}
-
-	duplicates := make(map[string]*duplicate)
-
-	for _, cleanupFile := range cleanupFiles {
-		var key string
-		switch mode {
-		case ModePathOnly:
-			key = normalizeForComparison(cleanupFile.rel, ignoreCase)
-		case ModePathSize:
-			key = normalizeForComparison(cleanupFile.rel, ignoreCase) + "|" + fmt.Sprintf("%d", cleanupFile.size)
-		case ModeFilenameSize:
-			key = normalizeForComparison(filepath.Base(cleanupFile.rel), ignoreCase) + "|" + fmt.Sprintf("%d", cleanupFile.size)
-		case ModePathHash:
-			if cleanupFile.hash != "" {
-				key = normalizeForComparison(cleanupFile.rel, ignoreCase) + "|" + cleanupFile.hash
-			}
-		case ModeHashOnly:
-			if cleanupFile.hash != "" {
-				key = cleanupFile.hash
-			}
-		case ModePixelHash:
-			if cleanupFile.pixelHash != "" {
-				key = cleanupFile.pixelHash
-			}
-		}
-
-		if key != "" {
-			if refFile, exists := referenceIndex[key]; exists {
-				if dup, exists := duplicates[key]; exists {
-					dup.cleanup = append(dup.cleanup, cleanupFile)
-				} else {
-					duplicates[key] = &duplicate{
-						reference: refFile,
-						cleanup:   []*file{cleanupFile},
-					}
-				}
-			}
-		}
-	}
-
-	// Safe partial-hash verification: re-confirm each match with a full hash.
-	if mode == ModeHashOnly && partial && !unsafePartial {
-		fmt.Fprintf(out, "Verifying %d partial hash match groups with full hash...\n", len(duplicates))
-		for key, dup := range duplicates {
-			refFull, err := computeHash(dup.reference.abs)
-			if err != nil {
-				delete(duplicates, key)
-				continue
-			}
-			var verified []*file
-			for _, cf := range dup.cleanup {
-				cfFull, err := computeHash(cf.abs)
-				if err != nil {
-					continue
-				}
-				if cfFull == refFull {
-					verified = append(verified, cf)
-				}
-			}
-			if len(verified) == 0 {
-				delete(duplicates, key)
-			} else {
-				dup.cleanup = verified
-			}
-		}
-	}
-
-	var result []duplicate
-	for _, dup := range duplicates {
-		sort.Slice(dup.cleanup, func(i, j int) bool {
-			return dup.cleanup[i].abs < dup.cleanup[j].abs
-		})
-		result = append(result, *dup)
-	}
-
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].reference.abs < result[j].reference.abs
-	})
-
-	fmt.Fprintf(out, "Found %d duplicate groups\n", len(result))
-	return result
-}
-
-// findInternalDuplicates finds duplicates within a single tree.
-// The alphabetically first absolute path in each group is kept.
-func findInternalDuplicates(files []*file, mode Mode, ignoreCase bool, partial, unsafePartial bool, out *os.File) []duplicate {
-	fmt.Fprintf(out, "Finding internal duplicates using %s mode (case-insensitive: %v)...\n", mode, ignoreCase)
-	if partial {
-		if unsafePartial {
-			fmt.Fprintln(out, "Partial hash mode: 3×1 MB segments — verification SKIPPED (--unsafe)")
-		} else {
-			fmt.Fprintln(out, "Partial hash mode: 3×1 MB segments — full-hash verify enabled")
-		}
-	}
-
-	if mode == ModePathHash || mode == ModeHashOnly {
-		fmt.Fprintln(out, "Computing file hashes...")
-		if mode == ModeHashOnly {
-			// Size pre-filter: only hash files whose size appears at least twice.
-			sizeCount := make(map[int64]int, len(files))
-			for _, f := range files {
-				sizeCount[f.size]++
-			}
-			var toHash []*file
-			for _, f := range files {
-				if sizeCount[f.size] >= 2 {
-					toHash = append(toHash, f)
-				}
-			}
-			fmt.Fprintf(out, "Size pre-filter: hashing %d/%d files\n", len(toHash), len(files))
-			hashFiles(toHash, partial, os.Stdout)
-		} else {
-			hashFiles(files, partial, os.Stdout)
-		}
-	} else if mode == ModePixelHash {
-		toHash := filterByDimensionCount(files, out)
-		fmt.Fprintln(out, "Computing pixel hashes...")
-		hashImages(toHash, os.Stdout)
-	}
-
-	groups := make(map[string][]*file)
-
-	switch mode {
-	case ModePathOnly:
-		for _, f := range files {
-			key := normalizeForComparison(f.rel, ignoreCase)
-			groups[key] = append(groups[key], f)
-		}
-	case ModePathSize:
-		for _, f := range files {
-			key := normalizeForComparison(f.rel, ignoreCase) + "|" + fmt.Sprintf("%d", f.size)
-			groups[key] = append(groups[key], f)
-		}
-	case ModeFilenameSize:
-		for _, f := range files {
-			key := normalizeForComparison(filepath.Base(f.rel), ignoreCase) + "|" + fmt.Sprintf("%d", f.size)
-			groups[key] = append(groups[key], f)
-		}
-	case ModePathHash:
-		for _, f := range files {
-			if f.hash != "" {
-				key := normalizeForComparison(f.rel, ignoreCase) + "|" + f.hash
-				groups[key] = append(groups[key], f)
-			}
-		}
-	case ModeHashOnly:
-		for _, f := range files {
-			if f.hash != "" {
-				groups[f.hash] = append(groups[f.hash], f)
-			}
-		}
-	case ModePixelHash:
-		for _, f := range files {
-			if f.pixelHash != "" {
-				groups[f.pixelHash] = append(groups[f.pixelHash], f)
-			}
-		}
-	}
-
-	// Safe partial-hash verification: re-hash each group fully and re-split.
-	// A partial-hash group can legitimately split into multiple full-hash subgroups.
-	if mode == ModeHashOnly && partial && !unsafePartial {
-		fmt.Fprintln(out, "Verifying partial hash match groups with full hash...")
-		verified := make(map[string][]*file)
-		for _, group := range groups {
-			if len(group) < 2 {
-				continue
-			}
-			subGroups := make(map[string][]*file)
-			for _, f := range group {
-				fh, err := computeHash(f.abs)
-				if err != nil {
-					continue
-				}
-				subGroups[fh] = append(subGroups[fh], f)
-			}
-			for fh, sg := range subGroups {
-				if len(sg) >= 2 {
-					verified[fh] = sg
-				}
-			}
-		}
-		groups = verified
-	}
-
-	var result []duplicate
-	for _, group := range groups {
-		if len(group) < 2 {
-			continue
-		}
-		sort.Slice(group, func(i, j int) bool {
-			return group[i].abs < group[j].abs
-		})
-		result = append(result, duplicate{
-			reference: group[0],
-			cleanup:   group[1:],
-		})
-	}
-
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].reference.abs < result[j].reference.abs
-	})
-
-	for i := range result {
-		sort.Slice(result[i].cleanup, func(a, b int) bool {
-			return result[i].cleanup[a].abs < result[i].cleanup[b].abs
-		})
-	}
-
-	fmt.Fprintf(out, "Found %d duplicate groups\n", len(result))
-	return result
-}
-
-func output(outFile *os.File, s string) {
-	if outFile != nil {
-		fmt.Fprintln(outFile, s)
-	} else {
-		fmt.Println(s)
-	}
-}
-
-func processDuplicates(duplicates []duplicate, dryRun bool, delete bool, moveTo string, outFile *os.File) error {
-	totalDupes := 0
-	for _, dup := range duplicates {
-		totalDupes += len(dup.cleanup)
-	}
-
-	if dryRun || !delete {
-		for i, dup := range duplicates {
-			output(outFile, fmt.Sprintf("\nGroup %d:", i+1))
-			output(outFile, fmt.Sprintf("  Reference: %s", dup.reference.abs))
-			for _, f := range dup.cleanup {
-				action := "Delete"
-				if moveTo != "" {
-					action = "Move"
-				}
-				output(outFile, fmt.Sprintf("  %s: %s", action, f.abs))
-			}
-		}
-		output(outFile, fmt.Sprintf("\nWould remove %d duplicate files across %d groups", totalDupes, len(duplicates)))
-		output(outFile, "\nDry-run enabled. No files affected.")
-		return nil
-	}
-
-	fmt.Printf("\nThis will %s %d files. Confirm (y/N): ",
-		map[bool]string{true: "delete", false: "move"}[moveTo == ""], totalDupes)
-
-	scanner := bufio.NewScanner(os.Stdin)
-	if !scanner.Scan() || strings.ToLower(strings.TrimSpace(scanner.Text())) != "y" {
-		output(outFile, "Aborted.")
-		return nil
-	}
-
-	var failed int
-	for _, dup := range duplicates {
-		for _, f := range dup.cleanup {
-			var err error
-			if moveTo != "" {
-				dest := filepath.Join(moveTo, filepath.Base(f.abs))
-				err = os.Rename(f.abs, dest)
-			} else {
-				err = os.Remove(f.abs)
-			}
-
-			if err != nil {
-				output(outFile, fmt.Sprintf("Failed to process %s: %v", f.abs, err))
-				failed++
-			}
-		}
-	}
-
-	if failed > 0 {
-		return fmt.Errorf("%d operations failed", failed)
-	}
-
-	output(outFile, fmt.Sprintf("Successfully processed %d duplicate files", totalDupes))
-	return nil
-}
-
-func removeEmptyDirs(roots []string, dryRun bool, outFile *os.File) {
-	for _, root := range roots {
-		output(outFile, fmt.Sprintf("Cleaning empty directories in: %s", root))
-		removed := removeEmptyDirsRecursive(root, dryRun, outFile)
-		output(outFile, fmt.Sprintf("Removed %d empty directories", removed))
-	}
-}
-
-func removeEmptyDirsRecursive(dir string, dryRun bool, outFile *os.File) int {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0
-	}
-
-	removedCount := 0
-	for _, entry := range entries {
-		if entry.IsDir() {
-			fullPath := filepath.Join(dir, entry.Name())
-			removedCount += removeEmptyDirsRecursive(fullPath, dryRun, outFile)
-		}
-	}
-
-	entries, err = os.ReadDir(dir)
-	if err != nil {
-		return removedCount
-	}
-
-	if len(entries) == 0 && dir != "" {
-		if dryRun {
-			output(outFile, fmt.Sprintf("  Would remove empty directory: %s", dir))
-		} else {
-			if err := os.Remove(dir); err == nil {
-				output(outFile, fmt.Sprintf("  Removed empty directory: %s", dir))
-				removedCount++
-			}
-		}
-	}
-
-	return removedCount
-}
-
-func run(cmd *cobra.Command, args []string) error {
-	reference, _ := cmd.Flags().GetString("reference")
-	cleanup, _ := cmd.Flags().GetStringSlice("cleanup")
-	modeStr, _ := cmd.Flags().GetString("mode")
-	moveTo, _ := cmd.Flags().GetString("move-to")
-	outPath, _ := cmd.Flags().GetString("out")
-	keepEmptyDirs, _ := cmd.Flags().GetBool("keep-empty-dirs")
-	ignoreCase, _ := cmd.Flags().GetBool("ignore-case")
-	partialHash, _ := cmd.Flags().GetBool("partial-hash")
-	unsafePartial, _ := cmd.Flags().GetBool("unsafe")
-	threshold, _ := cmd.Flags().GetInt("threshold")
-
-	mode := Mode(modeStr)
-	if mode != ModePathOnly && mode != ModePathSize && mode != ModeFilenameSize && mode != ModePathHash && mode != ModeHashOnly && mode != ModePixelHash && mode != ModePerceptualHash {
-		return fmt.Errorf("invalid mode: %s (use: path, path+size, filename+size, path+hash, hash, pixel-hash, perceptual-hash)", modeStr)
-	}
-
-	if unsafePartial && !partialHash {
-		return fmt.Errorf("--unsafe requires --partial-hash")
-	}
-	if partialHash && mode != ModeHashOnly && mode != ModePathHash {
-		return fmt.Errorf("--partial-hash only applies to hash and path+hash modes")
-	}
-	if mode == ModePerceptualHash && (threshold < 0 || threshold > 64) {
-		return fmt.Errorf("--threshold must be between 0 and 64")
-	}
-
-	// --- flexible validation for solo cleanup vs ref+cleanup ---
-	if reference != "" && len(cleanup) == 0 {
-		return fmt.Errorf("--cleanup is required when --reference is provided")
-	}
-	if reference == "" && len(cleanup) == 0 {
-		return fmt.Errorf("either --reference + --cleanup, or --cleanup alone is required")
-	}
-	if reference == "" && len(cleanup) > 1 {
-		return fmt.Errorf("internal dedupe requires exactly one --cleanup directory")
-	}
-
-	var outFile *os.File
-	if outPath != "" {
-		var err error
-		outFile, err = os.Create(outPath)
+	roots = append(roots, o.cleanup...)
+	canon := make([]string, len(roots))
+	for i, r := range roots {
+		c, err := canonical(r)
 		if err != nil {
 			return err
 		}
-		defer outFile.Close()
+		canon[i] = c
 	}
-
-	if mode == ModePathOnly && outFile != nil {
-		fmt.Fprintln(outFile, "\n⚠️  WARNING: Using 'path' mode - files matched by path ONLY!")
-		fmt.Fprintln(outFile, "   Files with different content but same path will be considered duplicates.")
-		fmt.Fprintln(outFile, "   This is UNSAFE unless you have identical directory structures.")
+	for i := range canon {
+		for j := i + 1; j < len(canon); j++ {
+			if within(canon[i], canon[j]) || within(canon[j], canon[i]) {
+				return fmt.Errorf("%s and %s overlap; reference and cleanup trees must be separate", roots[i], roots[j])
+			}
+		}
 	}
+	if o.moveTo != "" {
+		dest, err := canonical(o.moveTo)
+		if err != nil {
+			return err
+		}
+		for i, c := range canon {
+			if within(dest, c) {
+				return fmt.Errorf("--move-to %s lies inside scanned tree %s; choose a folder outside it", o.moveTo, roots[i])
+			}
+		}
+	}
+	return nil
+}
 
+func run(cmd *cobra.Command, _ []string) error {
+	o, err := parseFlags(cmd)
+	if err != nil {
+		return err
+	}
+	if err := checkRoots(o); err != nil {
+		return err
+	}
+	log := os.Stderr
 	start := time.Now()
 
-	var duplicates []duplicate
-	var emptyDirRoots []string
+	if o.match == engine.Path {
+		cli.Println(log, "WARNING: 'path' matching treats files with the same relative path as duplicates")
+		cli.Println(log, "         without comparing their content. Use it only for identical structures.")
+	}
+	cli.Printf(log, "Finding duplicates with %s matching (case-sensitive: %v)\n", o.match, o.engine.CaseSensitive)
 
-	if reference == "" {
-		// --- SOLO CLEANUP = INTERNAL DEDUPE ---
-		soloTree := cleanup[0]
-		output(outFile, fmt.Sprintf("Scanning tree: %s", soloTree))
-		files, err := scanTree(soloTree, os.Stdout)
+	r := report{
+		Tool: "ds", Command: "dupekill", Version: build.Version,
+		Match: o.match, CaseSensitive: o.engine.CaseSensitive, PartialHash: o.engine.Partial,
+		Action: "delete", Groups: []groupJSON{},
+	}
+	if o.moveTo != "" {
+		r.Action = "move"
+		dest, err := filepath.Abs(o.moveTo)
 		if err != nil {
 			return err
 		}
-		output(outFile, fmt.Sprintf("Found %d files", len(files)))
+		r.MoveTo = &dest
+	}
 
-		if mode == ModePerceptualHash {
-			duplicates = findInternalPerceptualDuplicates(files, threshold, outFile)
-		} else {
-			duplicates = findInternalDuplicates(files, mode, ignoreCase, partialHash, unsafePartial, outFile)
+	var groups []engine.Group
+	var cleanupTrees []*engine.Tree
+	if o.reference == "" {
+		tree, err := engine.Walk(o.cleanup[0], o.engine)
+		if err != nil {
+			return err
 		}
-		emptyDirRoots = []string{soloTree}
+		cli.Printf(log, "Found %d files in %s\n", len(tree.Files), tree.Root)
+		cleanupTrees = []*engine.Tree{tree}
+		r.FilesScanned = len(tree.Files)
+		if groups, err = engine.Internal(tree.Files, o.match, o.engine); err != nil {
+			return err
+		}
 	} else {
-		// --- REFERENCE + CLEANUP ---
-		output(outFile, fmt.Sprintf("Scanning reference tree: %s", reference))
-		referenceFiles, err := scanTree(reference, os.Stdout)
+		refTree, err := engine.Walk(o.reference, o.engine)
+		if err != nil {
+			return fmt.Errorf("reference: %w", err)
+		}
+		cli.Printf(log, "Found %d files in reference %s\n", len(refTree.Files), refTree.Root)
+		r.Reference = &refTree.Root
+		r.FilesScanned = len(refTree.Files)
+		var cleanupFiles []*engine.File
+		for _, c := range o.cleanup {
+			tree, err := engine.Walk(c, o.engine)
+			if err != nil {
+				return fmt.Errorf("cleanup: %w", err)
+			}
+			cli.Printf(log, "Found %d files in cleanup %s\n", len(tree.Files), tree.Root)
+			cleanupTrees = append(cleanupTrees, tree)
+			cleanupFiles = append(cleanupFiles, tree.Files...)
+			r.FilesScanned += len(tree.Files)
+		}
+		pairs, err := engine.Cross(refTree.Files, cleanupFiles, o.match, o.engine)
 		if err != nil {
 			return err
 		}
-		output(outFile, fmt.Sprintf("Found %d files in reference tree", len(referenceFiles)))
-
-		var allCleanupFiles []*file
-		for _, cleanupTree := range cleanup {
-			output(outFile, fmt.Sprintf("Scanning cleanup tree: %s", cleanupTree))
-			cleanupFiles, err := scanTree(cleanupTree, os.Stdout)
-			if err != nil {
-				return err
-			}
-			output(outFile, fmt.Sprintf("Found %d files in cleanup tree", len(cleanupFiles)))
-			allCleanupFiles = append(allCleanupFiles, cleanupFiles...)
-		}
-
-		if mode == ModePerceptualHash {
-			duplicates = findPerceptualDuplicates(referenceFiles, allCleanupFiles, threshold, outFile)
-		} else {
-			duplicates = findDuplicates(referenceFiles, allCleanupFiles, mode, ignoreCase, partialHash, unsafePartial, outFile)
-		}
-		emptyDirRoots = cleanup
+		groups = engine.CrossGroups(cleanupFiles, pairs)
+	}
+	for _, t := range cleanupTrees {
+		r.Cleanup = append(r.Cleanup, t.Root)
 	}
 
-	if len(duplicates) == 0 {
-		output(outFile, "No duplicates found.")
-		return nil
+	for _, g := range groups {
+		gj := groupJSON{Reference: g.Reference.Abs, Size: g.Reference.Size, Duplicates: []string{}}
+		for _, d := range g.Duplicates {
+			gj.Duplicates = append(gj.Duplicates, d.Abs)
+			r.DuplicateFiles++
+			r.DuplicateBytes += d.Size
+		}
+		r.Groups = append(r.Groups, gj)
 	}
+	cli.Printf(log, "Found %d duplicate files (%s) in %d groups\n", r.DuplicateFiles, humanBytes(r.DuplicateBytes), len(groups))
 
-	// Always show dry-run first
-	output(outFile, "\n=== DRY RUN RESULTS ===")
-	if err := processDuplicates(duplicates, true, false, moveTo, outFile); err != nil {
+	w, closeOut, err := cli.Report(o.outPath)
+	if err != nil {
 		return err
 	}
+	defer func() { _ = closeOut() }() // closed explicitly below; this covers early returns
 
-	// Ask for confirmation
-	fmt.Println("\nProceed with operations? (y/N): ")
-	scanner := bufio.NewScanner(os.Stdin)
-	if !scanner.Scan() {
-		fmt.Println("Aborted.")
-		return nil
+	if !o.asJSON {
+		writePlan(w, r)
 	}
 
-	response := strings.ToLower(strings.TrimSpace(scanner.Text()))
-	if response != "y" && response != "yes" {
-		fmt.Println("Aborted.")
-		return nil
+	apply, why := decide(o, r.DuplicateFiles)
+	r.NotAppliedWhy = why
+	if apply {
+		res := applyGroups(groups, cleanupTrees, o, log)
+		r.Applied = true
+		r.Results = res
+		if !o.asJSON {
+			writeResults(w, res, r.Action)
+		}
+	} else if !o.asJSON && why != "" {
+		cli.Printf(w, "\nNot applied: %s\n", why)
 	}
 
-	// Perform actual operations
-	output(outFile, "\n=== DELETION OPERATIONS ===")
-	if err := processDuplicates(duplicates, false, true, moveTo, outFile); err != nil {
+	r.Problems = o.engine.Problems.List()
+	r.ElapsedSeconds = time.Since(start).Seconds()
+	if o.asJSON {
+		err = cli.WriteJSON(w, r)
+	} else if len(r.Problems) > 0 {
+		cli.Printf(w, "\n=== Problems (%d) ===\n", len(r.Problems))
+		for _, p := range r.Problems {
+			cli.Printf(w, "%s: %s: %s\n", p.Op, p.Path, p.Error)
+		}
+	}
+	if cerr := closeOut(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		return err
 	}
+	cli.Printf(log, "Done in %v.\n", time.Since(start).Round(time.Millisecond))
 
-	// Empty directory cleanup (if not disabled)
-	if !keepEmptyDirs {
-		output(outFile, "\n=== Empty Directory Cleanup ===")
-		removeEmptyDirs(emptyDirRoots, false, outFile)
+	if len(r.Problems) > 0 || (r.Results != nil && len(r.Results.Failed) > 0) {
+		return cli.Exit(cli.ExitError)
 	}
-
-	elapsed := time.Since(start)
-	output(outFile, fmt.Sprintf("\nDone in %v.", elapsed))
 	return nil
 }
 
+// decide returns whether to apply the plan, and if not, why.
+func decide(o *options, n int) (bool, string) {
+	switch {
+	case n == 0:
+		return false, ""
+	case o.dryRun:
+		return false, "dry run (--dry-run)"
+	case o.yes:
+		return true, ""
+	case !cli.IsTerminal(os.Stdin):
+		return false, "stdin is not a terminal; re-run with --yes to apply"
+	}
+	verb := "delete"
+	if o.moveTo != "" {
+		verb = "move"
+	}
+	where := ""
+	if o.outPath != "" {
+		where = " (listed in " + o.outPath + ")"
+	}
+	cli.Printf(os.Stderr, "\n%s %d duplicate files%s? [y/N]: ", capitalize(verb), n, where)
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	answer := strings.ToLower(strings.TrimSpace(line))
+	if answer == "y" || answer == "yes" {
+		return true, ""
+	}
+	return false, "declined at prompt"
+}
+
+func applyGroups(groups []engine.Group, trees []*engine.Tree, o *options, log io.Writer) *results {
+	res := &results{Processed: []string{}, Skipped: []outcome{}, Failed: []outcome{}, RemovedDirs: []string{}}
+	labels := rootLabels(trees)
+	touched := make(map[string]string) // parent dir -> its cleanup root
+
+	for _, g := range groups {
+		for _, d := range g.Duplicates {
+			if reason := unsafeToRemove(g.Reference, d); reason != "" {
+				res.Skipped = append(res.Skipped, outcome{d.Abs, reason})
+				continue
+			}
+			var err error
+			if o.moveTo != "" {
+				dest := filepath.Join(o.moveTo, labels[d.Root], d.Rel)
+				err = moveFile(d.Abs, dest)
+			} else {
+				err = os.Remove(d.Abs)
+			}
+			if err != nil {
+				res.Failed = append(res.Failed, outcome{d.Abs, err.Error()})
+				continue
+			}
+			res.Processed = append(res.Processed, d.Abs)
+			touched[filepath.Dir(d.Abs)] = d.Root
+		}
+	}
+	if !o.keepEmptyDirs {
+		res.RemovedDirs = removeEmptiedDirs(touched)
+	}
+	cli.Printf(log, "Processed %d, skipped %d, failed %d; removed %d emptied directories\n",
+		len(res.Processed), len(res.Skipped), len(res.Failed), len(res.RemovedDirs))
+	return res
+}
+
+// unsafeToRemove re-checks a duplicate immediately before acting on it and
+// returns a reason to leave it alone, or "" if removal is safe.
+func unsafeToRemove(ref, dup *engine.File) string {
+	refInfo, err := os.Stat(ref.Abs)
+	if err != nil {
+		return "reference no longer readable: " + err.Error()
+	}
+	if refInfo.Size() != ref.Size {
+		return "reference changed since scan"
+	}
+	dupInfo, err := os.Stat(dup.Abs)
+	if err != nil {
+		return "no longer readable: " + err.Error()
+	}
+	if dupInfo.Size() != dup.Size || !dupInfo.ModTime().Equal(dup.ModTime) {
+		return "changed since scan"
+	}
+	if os.SameFile(refInfo, dupInfo) {
+		return "same file as reference (hard link or overlapping path)"
+	}
+	return ""
+}
+
+// rootLabels names each cleanup root's subfolder under --move-to, so moved
+// files keep their relative paths and roots with equal names stay apart.
+func rootLabels(trees []*engine.Tree) map[string]string {
+	labels := make(map[string]string, len(trees))
+	used := make(map[string]int)
+	for _, t := range trees {
+		base := filepath.Base(t.Root)
+		base = strings.Trim(strings.TrimSuffix(base, ":"), `\/`)
+		if base == "" || base == "." {
+			base = strings.TrimSuffix(filepath.VolumeName(t.Root), ":")
+		}
+		if base == "" {
+			base = "root"
+		}
+		used[base]++
+		if used[base] > 1 {
+			base = fmt.Sprintf("%s-%d", base, used[base])
+		}
+		labels[t.Root] = base
+	}
+	return labels
+}
+
+// moveFile moves src to dest without ever overwriting dest. When a rename is
+// impossible (e.g. across volumes) it copies, verifies the copy's content,
+// and only then removes the source.
+func moveFile(src, dest string) error {
+	if _, err := os.Lstat(dest); err == nil {
+		return fmt.Errorf("destination exists: %s", dest)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(src, dest); err == nil {
+		return nil
+	}
+	if err := copyFile(src, dest); err != nil {
+		return err
+	}
+	srcSum, err := engine.HashFull(src)
+	if err != nil {
+		_ = os.Remove(dest) // keep the source; the copy is unverified
+		return err
+	}
+	destSum, err := engine.HashFull(dest)
+	if err != nil || destSum != srcSum {
+		_ = os.Remove(dest) // keep the source; the copy is bad
+		if err == nil {
+			err = fmt.Errorf("copy verification failed for %s", dest)
+		}
+		return err
+	}
+	return os.Remove(src)
+}
+
+func copyFile(src, dest string) (err error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = out.Close()
+			_ = os.Remove(dest) // never leave a partial copy behind
+		}
+	}()
+	if _, err = io.Copy(out, in); err != nil {
+		return err
+	}
+	if err = out.Sync(); err != nil {
+		return err
+	}
+	if err = out.Close(); err != nil {
+		return err
+	}
+	return os.Chtimes(dest, info.ModTime(), info.ModTime())
+}
+
+// removeEmptiedDirs removes directories this run emptied, walking up from
+// each touched directory towards (never including) its cleanup root. It never
+// touches directories that were already empty elsewhere in the tree.
+func removeEmptiedDirs(touched map[string]string) []string {
+	dirs := make([]string, 0, len(touched))
+	for d := range touched {
+		dirs = append(dirs, d)
+	}
+	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
+	removed := []string{}
+	for _, d := range dirs {
+		root := touched[d]
+		for d != root && within(d, root) {
+			if err := os.Remove(d); err != nil { // fails unless empty
+				break
+			}
+			removed = append(removed, d)
+			d = filepath.Dir(d)
+		}
+	}
+	sort.Strings(removed)
+	return removed
+}
+
+func writePlan(w io.Writer, r report) {
+	verb := "Delete"
+	if r.Action == "move" {
+		verb = "Move"
+	}
+	for i, g := range r.Groups {
+		cli.Printf(w, "\nGroup %d:\n  Keep: %s\n", i+1, g.Reference)
+		for _, d := range g.Duplicates {
+			cli.Printf(w, "  %s: %s\n", verb, d)
+		}
+	}
+	if len(r.Groups) == 0 {
+		cli.Println(w, "No duplicates found.")
+		return
+	}
+	cli.Printf(w, "\nPlan: %s %d duplicate files (%s) across %d groups.\n",
+		strings.ToLower(verb), r.DuplicateFiles, humanBytes(r.DuplicateBytes), len(r.Groups))
+}
+
+func writeResults(w io.Writer, res *results, action string) {
+	cli.Printf(w, "\n=== Results ===\n%sd %d files\n", capitalize(action), len(res.Processed))
+	for _, s := range res.Skipped {
+		cli.Printf(w, "Skipped %s: %s\n", s.Path, s.Reason)
+	}
+	for _, f := range res.Failed {
+		cli.Printf(w, "Failed %s: %s\n", f.Path, f.Reason)
+	}
+	for _, d := range res.RemovedDirs {
+		cli.Printf(w, "Removed empty directory %s\n", d)
+	}
+}
+
+func capitalize(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+// Cmd is `ds dupekill` (alias `ds dedupe`).
 var Cmd = &cobra.Command{
-	Use:   "dupekill",
-	Short: "Remove duplicate files from cleanup trees that exist in reference tree",
-	RunE:  run,
+	Use:     "dupekill",
+	Aliases: []string{"dedupe"},
+	Short:   "Delete or move duplicate files",
+	Long: `Find duplicates and delete them or move them away.
+
+With --reference, files in the --cleanup trees that duplicate a file in the
+reference tree are removed; the reference tree is never modified. With
+--cleanup alone, duplicates within that one tree are removed, keeping the
+alphabetically first path of each group.
+
+Match strategies (--match), as in twincheck except smart:
+  path, path+size, name+size, path+hash, hash (default), pixel, perceptual
+
+Safety: the plan is always shown first. Nothing is changed without a "y" at
+the prompt or --yes; without a terminal and without --yes it is a dry run.
+Overlapping trees are refused, and every file is re-checked (still present,
+unchanged since the scan, not the reference itself) right before removal.
+--move-to keeps relative paths and never overwrites; across volumes it
+copies, verifies the copy's hash, then removes the original. Afterwards only
+directories that this run emptied are removed (--keep-empty-dirs to keep).
+
+Exit status: 0 success, 2 error, problems, or failed operations.`,
+	Example: `  ds dupekill --reference /master --cleanup /incoming --dry-run
+  ds dupekill --reference /master --cleanup /incoming --json --yes
+  ds dedupe --cleanup /photos --match pixel --move-to /trash/dupes`,
+	Args: cobra.NoArgs,
+	RunE: run,
 }
 
 func init() {
-	Cmd.Flags().String("reference", "", "reference tree (files to keep, never modified)")
-	Cmd.Flags().StringSlice("cleanup", nil, "trees to clean up (remove duplicates from); use alone for internal dedupe")
-	Cmd.Flags().String("mode", "hash", "dedup mode: path | path+size | filename+size | path+hash | hash | pixel-hash | perceptual-hash")
-	Cmd.Flags().String("move-to", "", "move duplicates to directory")
-	Cmd.Flags().String("out", "", "output report file")
-	Cmd.Flags().Bool("keep-empty-dirs", false, "keep empty directories (default: remove them after deduplication)")
-	Cmd.Flags().Bool("ignore-case", true, "case-insensitive path/filename matching (default: true)")
-	Cmd.Flags().Bool("partial-hash", false, "hash 3×1 MB segments (header+center+footer) instead of full files; fastest for large media; requires hash or path+hash mode")
-	Cmd.Flags().Bool("unsafe", false, "with --partial-hash: skip full-hash verification of matches (faster, near-zero false positive risk for photos/videos)")
-	Cmd.Flags().Int("threshold", 5, "perceptual-hash mode: max Hamming distance (0-64) between image hashes to count as a match; lower is stricter")
+	f := Cmd.Flags()
+	f.String("reference", "", "reference tree: files to keep, never modified")
+	f.StringSlice("cleanup", nil, "tree to remove duplicates from (repeatable); alone for single-tree dedupe")
+	f.String("match", string(engine.Hash), "match strategy (see above)")
+	f.String("move-to", "", "move duplicates into this folder instead of deleting them")
+	f.Bool("keep-empty-dirs", false, "keep directories emptied by this run")
+	f.Bool("dry-run", false, "only report the plan")
+	f.BoolP("yes", "y", false, "apply without prompting (for scripts and agents)")
+	f.Bool("json", false, "write the report as JSON")
+	f.StringP("out", "o", "", "write the report to this file instead of stdout")
+	f.Bool("case-sensitive", false, "compare paths and names case-sensitively (default: case-insensitive)")
+	f.Bool("partial-hash", false, "hash 3x1 MB segments first, verify matches with a full hash (hash, path+hash)")
+	f.Bool("unsafe", false, "with --partial-hash: skip the full-hash verification")
+	f.Int("threshold", 5, "perceptual: max Hamming distance (0-64); lower is stricter")
+	f.Int("workers", engine.DefaultWorkers, "concurrent file readers")
+
+	f.String("mode", "", "")
+	_ = f.MarkDeprecated("mode", "use --match")
+	f.Bool("ignore-case", true, "")
+	_ = f.MarkDeprecated("ignore-case", "use --case-sensitive")
 }
